@@ -169,6 +169,7 @@ impl Outbounds<'_> {
             process_name: None,
             mac: None,
             dscp: None,
+            user: None,
         };
         // Reload publishes router, config, groups and runtimes under these locks, in this order.
         let router = self.router.read().await;

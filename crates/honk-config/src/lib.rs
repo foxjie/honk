@@ -15,6 +15,7 @@ pub mod error;
 pub mod experimental;
 pub mod group;
 pub mod group_graph;
+pub mod inbound;
 pub mod node;
 pub mod options;
 pub mod parser;
