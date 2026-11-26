@@ -348,7 +348,10 @@ impl ControlPlaneHandle {
         };
         drop(score_feedback);
 
+        #[cfg(feature = "native-api")]
         let native_flow_id = observation.flow().map(|flow| flow.id().to_owned());
+        #[cfg(not(feature = "native-api"))]
+        let native_flow_id: Option<String> = None;
         #[cfg(feature = "native-api")]
         let chains = connection_chains(
             selection_chains
@@ -360,7 +363,8 @@ impl ControlPlaneHandle {
         );
         #[cfg(not(feature = "native-api"))]
         let chains = Vec::new();
-        observation.tcp_connected(&chains, &winner.target.node);
+        #[cfg(feature = "native-api")]
+        observation.tcp_connected(&chains, &winner.target);
 
         Ok(Ok(ProxySession {
             stream: winner.stream,
