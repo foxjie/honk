@@ -347,7 +347,7 @@ inbound {
 - 每个 `socks5 { ... }` 或 `http { ... }` 块是一个监听器；声明多个即可同时服务多个套接字。任何一条代理字节流动之前会话都必须先通过认证：SOCKS5 走 RFC 1929 用户名/口令（从不提供 RFC 1928 的 no-auth 方法），HTTP 走 `Proxy-Authorization: Basic`（缺失或错误凭据一律返回带新挑战的 `407`）。口令按原样比较；Basic 凭据以 base64 明文过网（base64 是编码不是加密），请保护好配置文件，暴露到 LAN 前设好防火墙或自备 TLS，敏感场景改用 SOCKS5，做法与 `experimental.clash_api` 相同。
 - SOCKS5 仅服务 `CONNECT`，支持 IPv4、IPv6 与域名目标；`BIND` 与 `UDP ASSOCIATE` 会被拒绝，监听器只中继 TCP。域名目标在路由与拨号前先经 honk 自身 DNS 本地解析；选中的代理节点仍会远端解析域名。
 - HTTP(S) 监听器服务 `CONNECT`（TLS 及隧道内一切内容端到端透传）与绝对形请求（`GET http://host/path HTTP/1.1`）：请求行改写为 origin-form，逐跳头剥离，并钉死 `Connection: close` 后经已路由的出站转发——明文 HTTP 无需 TLS 拦截即可工作。origin-form 请求行返回 `400`，其他 URI scheme 返回 `501`。
-- 认证后的用户名就是 `user(...)` 匹配的路由事实（mihomo `in-user` 的对应物）：`user(alice) -> auto`。被接管流量不携带用户，`user(...)` 只会匹配入站会话。见[条件函数](./reference/routing.md#condition-functions)。
+- 认证后的用户名就是 `user(...)` 匹配的路由事实（mihomo `in-user` 的对应物）：`user(alice) -> auto`。被接管流量不携带用户，`user(...)` 只会匹配入站会话。见[条件函数](./reference/routing.md#条件函数)。
 - 监听器并入运行时纪元（epoch）：reload 按新配置重绑，已建立会话随正常停机序列排空。
 
 ## 订阅
