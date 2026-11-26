@@ -166,6 +166,7 @@ impl ControlPlaneHandle {
                 &conn_info,
                 true,
                 None,
+                None,
                 #[cfg(feature = "native-api")]
                 observation.is_recording(),
             )
@@ -174,7 +175,9 @@ impl ControlPlaneHandle {
         // route/rule evidence before the mode override rewrites the decision.
         observation.routed(&mut route);
         let matched_rule = route.matched_rule.take();
-        let mode_decision = self.apply_mode_override(&mut route).await;
+        let mode_decision = self
+            .apply_mode_override(&mut route, crate::control::reload::OutboundConstraint::Any)
+            .await;
         let outbound_name = mode_decision.name;
         let mode_constraint = mode_decision.constraint;
         observation.mode_applied(&outbound_name);
@@ -233,6 +236,7 @@ impl ControlPlaneHandle {
             mut selection_chains,
             _final_owners,
             health_ipver,
+            route_revision,
         ) = {
             let context = tcp_score_context(target_addr, domain.as_deref(), ipver);
             let plan = observation.observe_tcp_plan(selection_observer.as_ref(), || {
@@ -253,7 +257,7 @@ impl ControlPlaneHandle {
         } else {
             candidates.truncate(1);
         }
-        score_feedback.retain(|id, _| candidates.iter().any(|node| node.id == *id));
+        score_feedback.retain(|key, _| candidates.iter().any(|target| target.key() == *key));
 
         if candidates.is_empty() {
             debug!(
@@ -292,7 +296,7 @@ impl ControlPlaneHandle {
         };
 
         let cold_urltest = selection_mode == SelectionPlanMode::ColdUrlTest;
-        let candidate_refs: Vec<&Node> = candidates.iter().collect();
+        let candidate_refs: Vec<&OwnedTarget> = candidates.iter().collect();
         let dial_deadline = tokio::time::Instant::now() + overall_dial_timeout;
         let raced = self
             .race_candidates(
@@ -305,7 +309,9 @@ impl ControlPlaneHandle {
                 connect_timeout,
                 dial_deadline,
                 Arc::clone(&runtime_generation),
+                &generation_group_manager,
                 health_ipver,
+                route_revision,
                 &score_feedback,
                 cold_urltest,
                 #[cfg(feature = "native-api")]
@@ -319,7 +325,9 @@ impl ControlPlaneHandle {
             Ok(None) => {
                 self.stats.record_error(&outbound_name, outbound_kind);
                 drop(outbound_guard);
-                let refusal = if outbound_name == "block" || only_block_nodes(&candidates) {
+                let refusal = if outbound_name == "block"
+                    || only_block_nodes(candidates.iter().map(|target| &target.node))
+                {
                     observation
                         .finish(crate::observe::vocab::ConnectionState::Blocked, "policy_block");
                     ProxyRefusal::Blocked
@@ -343,16 +351,20 @@ impl ControlPlaneHandle {
         let native_flow_id = observation.flow().map(|flow| flow.id().to_owned());
         #[cfg(feature = "native-api")]
         let chains = connection_chains(
-            selection_chains.remove(&winner.node.id).unwrap_or_default(),
-            &winner.node.name,
+            selection_chains
+                .remove(&winner.target.key())
+                .unwrap_or_default(),
+            &winner.target.node,
+            winner.target.hop_names(),
+            winner.target.collapse == crate::group::ExitCollapse::Direct,
         );
         #[cfg(not(feature = "native-api"))]
         let chains = Vec::new();
-        observation.tcp_connected(&chains, &winner.node);
+        observation.tcp_connected(&chains, &winner.target.node);
 
         Ok(Ok(ProxySession {
             stream: winner.stream,
-            node: winner.node,
+            node: winner.target.node,
             outbound_name,
             outbound_kind,
             target_addr,
