@@ -402,6 +402,7 @@ impl FlatNode {
                         | NodeProtocol::VMess
                         | NodeProtocol::VLess
                         | NodeProtocol::AnyTLS
+                        | NodeProtocol::Socks5
                 ),
             network
         );
@@ -632,6 +633,7 @@ impl FlatNode {
             NodeProtocol::Socks5 => OutboundConfig::Socks5(Socks5Config {
                 username: flat.username.take(),
                 password: flat.password.take(),
+                network: flat.network.take(),
             }),
             NodeProtocol::Hysteria2 => {
                 let tls = flat.take_tls();
@@ -878,6 +880,7 @@ impl<'a> WireOptions<'a> {
             OutboundConfig::Socks5(config) => {
                 wire.username = config.username.as_deref();
                 wire.password = config.password.as_deref();
+                wire.network = config.network.as_deref();
             }
             OutboundConfig::Hysteria2(config) => {
                 wire.username = config.auth.as_deref();

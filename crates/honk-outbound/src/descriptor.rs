@@ -140,7 +140,7 @@ static DESCRIPTORS: &[ProtocolDescriptor] = &[
     // stream is safe to pool and reuse directly.
     ProtocolDescriptor {
         protocol: NodeProtocol::Socks5,
-        supports_udp: always,
+        supports_udp: network_allows_udp,
         pool_ready_streams: always,
         pool_bare_tcp: always,
         supports_warm: no_warm,

@@ -434,7 +434,7 @@ fn clash_imports_intrinsic_udp_nodes_but_rejects_false_restrictions() {
     password: secret
     udp: true
   - name: false-restriction
-    type: socks5
+    type: hysteria2
     server: false.example
     port: 1080
     udp: false
@@ -447,6 +447,32 @@ fn clash_imports_intrinsic_udp_nodes_but_rejects_false_restrictions() {
             .collect::<Vec<_>>(),
         ["ss-udp", "socks-udp", "hy2-udp", "tuic-udp", "juicity-udp"]
     );
+}
+
+#[test]
+fn clash_socks5_udp_restriction_imports_the_tcp_node() {
+    // socks5 honors udp:false as a tcp-only marker (2026-11-30 fork patch),
+    // mirroring the vmess/trojan restriction semantics.
+    let yaml = r#"proxies:
+  - {name: socks-udp, type: socks5, server: socks.example, port: 1080, udp: true}
+  - {name: socks-tcp-only, type: socks5, server: socks.example, port: 1080, udp: false}
+"#;
+    let nodes = parse_clash_subscription(yaml, None).unwrap();
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        ["socks-udp", "socks-tcp-only"]
+    );
+    assert_eq!(nodes[0].socks5().unwrap().network, None);
+    assert_eq!(nodes[1].socks5().unwrap().network.as_deref(), Some("tcp"));
+    assert!(honk_outbound::descriptor::carries_udp(
+        honk_outbound::descriptor::UdpPath::Own(&nodes[0])
+    ));
+    assert!(!honk_outbound::descriptor::carries_udp(
+        honk_outbound::descriptor::UdpPath::Own(&nodes[1])
+    ));
 }
 
 #[test]

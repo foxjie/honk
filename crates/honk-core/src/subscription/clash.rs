@@ -218,7 +218,11 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
     // cannot honor, not a restriction, so the node still imports for TCP.
     let udp_restrictable = matches!(
         protocol,
-        NodeProtocol::Trojan | NodeProtocol::VMess | NodeProtocol::VLess | NodeProtocol::AnyTLS
+        NodeProtocol::Trojan
+            | NodeProtocol::VMess
+            | NodeProtocol::VLess
+            | NodeProtocol::AnyTLS
+            | NodeProtocol::Socks5
     );
     if udp == Some(false) && !udp_restrictable {
         return Err("UDP restriction is unsupported for this protocol");
@@ -434,6 +438,9 @@ fn apply_stream(mapping: &Mapping, node: &mut Node, udp: Option<bool>) -> Result
                 // representable; `udp: true` keeps the TCP node as-is.
                 OutboundConfig::Vmess(config) if !udp => config.network = Some(network),
                 OutboundConfig::Vless(config) => config.network = Some(network),
+                // SOCKS5 relays UDP only when the upstream says so; a `udp: false`
+                // subscription entry restricts it to TCP like the stream protocols.
+                OutboundConfig::Socks5(config) if !udp => config.network = Some(network),
                 _ => {}
             }
         }

@@ -193,6 +193,9 @@ pub struct ShadowsocksConfig {
 pub struct Socks5Config {
     pub username: Option<String>,
     pub password: Option<String>,
+    /// Packet-network restriction mirroring Trojan/VLess semantics: a subscription
+    /// `udp: false` records "tcp" so `network_allows_udp` gates UDP selection.
+    pub network: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -382,6 +385,7 @@ impl OutboundConfig {
     pub fn network(&self) -> Option<&str> {
         match self {
             Self::Trojan(config) => config.network.as_deref(),
+            Self::Socks5(config) => config.network.as_deref(),
             Self::Vmess(config) => config.network.as_deref(),
             Self::Vless(config) => config.network.as_deref(),
             Self::AnyTls(config) => config.network.as_deref(),
