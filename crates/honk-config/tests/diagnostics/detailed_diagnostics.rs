@@ -282,6 +282,9 @@ fn structured_node_failure_retains_its_semantic_field() {
     let mut typed_headers = value.clone();
     typed_headers["transport"] = serde_json::json!("ws");
     typed_headers["ws_headers"] = serde_json::json!({"PRIVATE_INVALID": false});
+    let mut invalid_uot = value.clone();
+    invalid_uot["protocol"] = "vmess".into();
+    invalid_uot["udp_over_tcp"] = "PRIVATE_INVALID".into();
     value["flow"] = serde_json::json!("PRIVATE_INVALID");
     let alias_conflict = serde_json::json!({
         "name": "tuic",
@@ -302,6 +305,7 @@ fn structured_node_failure_retains_its_semantic_field() {
         (xhttp_headers, "nodes[1].xhttp"),
         (null_headers, "nodes[1].ws_headers"),
         (typed_headers, "nodes[1].ws_headers"),
+        (invalid_uot, "nodes[1].udp_over_tcp"),
     ] {
         let body = serde_json::json!({"nodes": [node]}).to_string();
         let mut diagnostics = Vec::new();
@@ -312,6 +316,34 @@ fn structured_node_failure_retains_its_semantic_field() {
         assert_eq!(error.diagnostic.entry_index, Some(1));
         assert!(error.diagnostic.line.is_some());
         assert!(!format!("{diagnostics:?}{error}").contains("PRIVATE_INVALID"));
+    }
+}
+
+#[test]
+fn quic_mtu_discovery_errors_name_the_shared_field() {
+    use serde_json::json;
+    for (shared, code) in [
+        (json!(false), "invalid-config-value"),
+        (json!("PRIVATE_INVALID"), "invalid-structured-config"),
+    ] {
+        let body = json!({"nodes": [{
+            "name": "hy2", "protocol": "hysteria2", "address": "example.invalid:443",
+            "port": 443, "password": "PRIVATE_SECRET", "hy2_disable_mtu_discovery": true,
+            "quic_disable_mtu_discovery": shared,
+        }]});
+        let mut diagnostics = Vec::new();
+        let error = honk_config::Config::from_json_str_with_detailed_diagnostics(
+            &body.to_string(),
+            &mut diagnostics,
+        )
+        .unwrap_err();
+        assert_eq!(error.diagnostic.code, code);
+        assert_eq!(
+            error.diagnostic.setting.to_string(),
+            "nodes[1].quic_disable_mtu_discovery"
+        );
+        assert_eq!(error.diagnostic.value, SafeValue::Redacted);
+        assert!(!format!("{diagnostics:?}{error}").contains("PRIVATE"));
     }
 }
 

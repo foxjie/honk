@@ -25,14 +25,17 @@ mod metrics;
 mod path_health;
 mod stream;
 
-use endpoint::clamp_quic_payload_size;
 use metrics::QuicClientConnectionMonitor;
 
-pub(crate) use endpoint::endpoint_config_with_mtu;
+pub(crate) use endpoint::{
+    MAX_QUIC_GSO_SEGMENTS, clamp_quic_payload_size, endpoint_config_with_mtu,
+};
 pub use endpoint::{
     client_endpoint, client_endpoint_with_mtu, client_endpoint_with_owner_and_tasks,
     marked_udp_socket,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use endpoint::{gso_transmit_segments, quic_gso_enabled};
 pub use metrics::{
     QuicConnectionMonitor, QuicStatsSnapshot, monitor_quic_connection, quic_stats_snapshot,
     record_quic_path_stall, record_quic_send_timeout,
@@ -357,8 +360,8 @@ pub async fn client_config(
         .collect::<Vec<u8>>();
     let ech = match crate::tls::load_ech_config_list(node)? {
         Some(list) => Some(Arc::new(list)),
-        None if tls.ech_enabled => {
-            let name = tls.sni.clone().unwrap_or_else(|| node.host().to_string());
+        None if tls.uses_ech_discovery() => {
+            let name = node.tls_server_name();
             crate::tls::discover_ech_config(&name).await.map(Arc::new)
         }
         None => None,
@@ -386,7 +389,7 @@ pub async fn client_config(
                 "{}|{}|{}|{}",
                 node.host(),
                 node.port,
-                tls.sni.clone().unwrap_or_else(|| node.host().to_string()),
+                node.tls_server_name(),
                 alpn.iter()
                     .map(|p| String::from_utf8_lossy(p).into_owned())
                     .collect::<Vec<_>>()
@@ -496,7 +499,7 @@ struct State<C> {
 pub struct QuicClient<C> {
     server_host: String,
     server_port: u16,
-    server_name: String,
+    pub(crate) server_name: String,
     config: ClientConfig,
     /// Optional custom endpoint constructor, called with the address family
     /// (`true` = IPv6) of the resolved server address. Hysteria2 uses this to

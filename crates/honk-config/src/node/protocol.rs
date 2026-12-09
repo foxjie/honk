@@ -179,6 +179,7 @@ impl StreamTransportOptions {
 pub struct QuicOptions {
     pub tls: TlsOptions,
     pub mtu: Option<u16>,
+    pub disable_mtu_discovery: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -211,8 +212,21 @@ pub struct VmessConfig {
     pub uuid: Option<String>,
     pub encryption: Option<String>,
     pub network: Option<String>,
+    pub udp_over_tcp: bool,
     pub transport: StreamTransportOptions,
     pub tls: TlsOptions,
+}
+
+impl VmessConfig {
+    pub fn udp_enabled(&self) -> bool {
+        self.udp_over_tcp
+            && self.network.as_deref().is_none_or(|network| {
+                matches!(
+                    crate::options::vocab::packet_network(network),
+                    Ok(Some(true))
+                )
+            })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -225,7 +239,6 @@ pub struct Hysteria2Config {
     pub hop_interval: Option<u64>,
     pub init_stream_recv_window: Option<u64>,
     pub init_conn_recv_window: Option<u64>,
-    pub disable_mtu_discovery: Option<bool>,
     pub quic: QuicOptions,
 }
 
@@ -361,6 +374,24 @@ impl OutboundConfig {
             | Self::Direct
             | Self::Block
             | Self::Chain(_) => None,
+        }
+    }
+
+    pub fn quic(&self) -> Option<&QuicOptions> {
+        match self {
+            Self::Hysteria2(config) => Some(&config.quic),
+            Self::Tuic(config) => Some(&config.quic),
+            Self::Juicity(config) => Some(&config.quic),
+            _ => None,
+        }
+    }
+
+    pub fn quic_mut(&mut self) -> Option<&mut QuicOptions> {
+        match self {
+            Self::Hysteria2(config) => Some(&mut config.quic),
+            Self::Tuic(config) => Some(&mut config.quic),
+            Self::Juicity(config) => Some(&mut config.quic),
+            _ => None,
         }
     }
 
@@ -505,6 +536,14 @@ impl OutboundConfig {
             } else {
                 "|xhttp-tls:0"
             });
+        }
+        if let Self::Vmess(config) = self
+            && config.udp_over_tcp
+        {
+            fingerprint.push_str("|uot:v2");
+            if !config.udp_enabled() {
+                fingerprint.push_str("|net:tcp");
+            }
         }
         fingerprint
     }

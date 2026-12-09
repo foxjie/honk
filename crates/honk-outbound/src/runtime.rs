@@ -394,7 +394,7 @@ impl NodeRuntime {
 
     fn build_xhttp(node: &Node) -> Option<Arc<crate::proxy::transport::xhttp::XhttpRuntime>> {
         #[cfg(not(any(feature = "rprx", test)))]
-        if node.protocol() == honk_config::types::NodeProtocol::VLess {
+        if !crate::proxy::ProxyRegistry::builtin_protocol_available(node.protocol()) {
             return None;
         }
         crate::proxy::transport::xhttp::XhttpRuntime::new(node)
@@ -1049,10 +1049,7 @@ impl OutboundRuntimeRegistry {
         for node in nodes.iter().filter(|node| node.chain_hops().is_none()) {
             // Validate cheap, fail-closed TLS inputs before publishing the
             // generation. The heavyweight SSL_CTX/root store stays lazy.
-            if node
-                .tls()
-                .is_some_and(|tls| tls.enabled || !tls.alpn.is_empty())
-            {
+            if node.uses_tls() {
                 crate::tls::validate_connector_config(node).map_err(|error| {
                     // Preserve typed I/O failures without retaining paths or raw TLS values.
                     RuntimeRegistryError::Tls(error.chain().find_map(|cause| {

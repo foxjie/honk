@@ -1188,25 +1188,6 @@ fn test_hysteria2_embedded_hop_ports() {
 }
 
 #[test]
-fn test_ech_query_params() {
-    // ech_config=<base64url ECHConfigList> enables ECH and carries the config.
-    let node = Node::from_share_link(
-        "hysteria2://pass@example.com:443/?sni=example.com&ech_config=QUJDMTIz",
-    )
-    .unwrap();
-    assert!(node.tls().unwrap().ech_enabled);
-    assert_eq!(node.tls().unwrap().ech_config.as_deref(), Some("QUJDMTIz"));
-
-    // Bare ech=1 toggles ECH without keys.
-    let node = Node::from_share_link(
-        "tuic://b831381d-6324-4d53-ad4f-8cda48b30811:p@example.com:443/?ech=1",
-    )
-    .unwrap();
-    assert!(node.tls().unwrap().ech_enabled);
-    assert!(node.tls().unwrap().ech_config.is_none());
-}
-
-#[test]
 fn test_tuic_window_params() {
     let node = Node::from_share_link(
         "tuic://b831381d-6324-4d53-ad4f-8cda48b30811:p@example.com:443/?initStreamReceiveWindow=4194304&initConnReceiveWindow=16777216",
@@ -1248,6 +1229,82 @@ fn test_tuic_alpn_and_congestion_params() {
             .unwrap();
     assert_eq!(node.tuic().unwrap().alpn, None);
     assert_eq!(node.tuic().unwrap().congestion, None);
+}
+
+#[test]
+fn quic_mtu_discovery_share_link_aliases() {
+    for protocol in ["tuic", "juicity", "hysteria2"] {
+        for (query, expected) in [
+            ("disable-mtu-discovery=1", true),
+            ("disable_mtu_discovery=TrUe", true),
+            ("disablePathMTUDiscovery=true", true),
+            ("disablePathMTUDiscovery=0&disable_mtu_discovery=1", false),
+            ("disable-mtu-discovery=0&disable_mtu_discovery=1", true),
+            ("disable_mtu_discovery=1&disablePathMTUDiscovery=", false),
+            (
+                "disable_mtu_discovery=1&disable_mtu_discovery=invalid",
+                false,
+            ),
+            ("disable-mtu-discovery=false&disable-mtu-discovery=1", true),
+            ("disablePathMTUDiscovery=%20true%20", false),
+            ("", false),
+        ] {
+            let link = format!("{protocol}://{UUID_A}:secret@example.com:443?mtu=1300&{query}");
+            let node = Node::from_share_link(&link).unwrap();
+            let quic = node.quic().unwrap();
+            assert_eq!(quic.disable_mtu_discovery, expected, "{protocol}: {query}");
+            assert_eq!(quic.mtu, Some(1300));
+        }
+    }
+}
+
+#[test]
+fn quic_mtu_discovery_flat_round_trip() {
+    use serde_json::Value;
+    const OLD: &str = "hy2_disable_mtu_discovery";
+    const SHARED: &str = "quic_disable_mtu_discovery";
+
+    for protocol in ["hysteria2", "tuic", "juicity"] {
+        for (legacy, shared) in [
+            (None, None),
+            (None, Some(false)),
+            (None, Some(true)),
+            (Some(true), None),
+            (Some(false), Some(false)),
+            (Some(true), Some(true)),
+        ] {
+            let hy2 = protocol == "hysteria2";
+            if legacy.is_some() && !hy2 {
+                continue;
+            }
+            let mut input = flat_credential_fixture(protocol);
+            input["password"] = "secret".into();
+            if let Some(value) = legacy {
+                input[OLD] = Value::Bool(value);
+            }
+            if let Some(value) = shared {
+                input[SHARED] = Value::Bool(value);
+            }
+            let node: Node = serde_json::from_value(input).unwrap();
+            let disabled = shared.or(legacy).unwrap_or(false);
+            assert_eq!(node.quic().unwrap().disable_mtu_discovery, disabled);
+            let wire = serde_json::to_value(&node).unwrap();
+            assert_eq!(wire.get(SHARED), disabled.then_some(&Value::Bool(true)));
+            let old = if hy2 && disabled {
+                Value::Bool(true)
+            } else {
+                Value::Null
+            };
+            assert_eq!(wire.get(OLD), Some(&old));
+            for restored in [
+                serde_json::from_value::<Node>(wire).unwrap(),
+                serde_yaml::from_str(&serde_yaml::to_string(&node).unwrap()).unwrap(),
+                toml::from_str(&toml::to_string(&node).unwrap()).unwrap(),
+            ] {
+                assert_eq!(restored, node);
+            }
+        }
+    }
 }
 
 #[test]
@@ -1980,6 +2037,66 @@ fn hy2_alias_preserves_userpass_and_hopping_identity() {
         );
         assert_eq!(node.outbound, canonical.outbound);
         assert_eq!(node.id, canonical.id);
+    }
+}
+
+#[test]
+fn shadowrocket_vmess_uot_requires_explicit_encoding() {
+    let authority = b64(&format!("auto:{UUID_A}@vmess.example.com:443"));
+    let parse = |query: &str| Node::from_share_link(&format!("vmess://{authority}?{query}"));
+    for (query, uot, udp) in [
+        ("udp=1", false, false),
+        ("packetEncoding=none", false, false),
+        ("packetEncoding=uot-v2", true, true),
+        ("packetEncoding=uot-v2&udp=1&udp=1", true, true),
+        ("packetEncoding=uot-v2&udp=1&udp=true", true, true),
+        ("packetEncoding=uot-v2&udp=true", true, true),
+        ("packetEncoding=uot-v2&udp=0", true, false),
+        ("packetEncoding=uot-v2&udp=0&udp=false", true, false),
+    ] {
+        let node = parse(query).unwrap();
+        let config = node.vmess().unwrap();
+        assert_eq!(
+            (config.udp_over_tcp, config.udp_enabled()),
+            (uot, udp),
+            "{query}"
+        );
+    }
+    for query in [
+        "packetEncoding=xudp",
+        "packetEncoding=auto",
+        "udp=2",
+        "udp=1&udp=0",
+        "packetEncoding=none&packetEncoding=uot-v2",
+        "vless_mode=legacy",
+    ] {
+        assert!(parse(query).is_err(), "{query}");
+    }
+}
+
+#[test]
+fn vmess_json_uot_accepts_only_explicit_booleans_including_xhttp() {
+    for net in ["tcp", "xhttp"] {
+        let mut fixture: serde_json::Value =
+            serde_json::from_str(&vmess_transport_fixture(Some(net))).unwrap();
+        let parse =
+            |value: &serde_json::Value| Node::from_share_link(&vmess_link(&value.to_string()));
+        let old = parse(&fixture).unwrap();
+        fixture["udp_over_tcp"] = false.into();
+        assert_eq!(parse(&fixture).unwrap().id, old.id);
+        fixture["udp_over_tcp"] = true.into();
+        let enabled = parse(&fixture).unwrap();
+        assert!(enabled.vmess().unwrap().udp_enabled());
+        assert_ne!(enabled.id, old.id);
+        for bad in [
+            serde_json::Value::Null,
+            "true".into(),
+            1.into(),
+            serde_json::json!({"enabled":true}),
+        ] {
+            fixture["udp_over_tcp"] = bad;
+            assert!(parse(&fixture).is_err(), "{net}: {fixture}");
+        }
     }
 }
 

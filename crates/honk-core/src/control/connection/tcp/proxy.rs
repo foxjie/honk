@@ -423,6 +423,10 @@ impl ControlPlaneHandle {
             self.connection_tracker.register(crate::connection_tracker::ConnectionEntry {
                 id: uuid::Uuid::new_v4().to_string(),
                 source: client_addr.to_string(),
+                // Inbound proxy sessions are accepted TCP streams; the L2 source
+                // MAC is not captured (no eBPF handoff on this path), so it stays
+                // None -- same contract the observation struct above uses.
+                src_mac: None,
                 destination: target_addr.to_string(),
                 proxy: node.name.clone(),
                 routed_outbound: self

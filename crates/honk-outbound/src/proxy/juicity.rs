@@ -192,19 +192,16 @@ impl JuicityHandler {
         let uuid = uuid::Uuid::parse_str(uuid_str)
             .with_context(|| format!("Juicity node '{}': invalid uuid", node.name))?;
         let password = juicity.password.as_deref().unwrap_or("").to_string();
-        let server_name = juicity
-            .quic
-            .tls
-            .sni
-            .clone()
-            .unwrap_or_else(|| node.host().to_string());
+        let server_name = node.tls_server_name().into_owned();
         // Upstream juicity (Go and juicity-rs) defaults to BBR on the client
         // when no congestion_control is configured.
         let config = crate::quic::client_config(
             node,
             &[b"h3"],
             crate::quic::QuicClientOptions {
+                congestion: Some(crate::quic::congestion_factory(Some("bbr"))),
                 keep_alive: Some(KEEP_ALIVE_INTERVAL),
+                disable_mtu_discovery: juicity.quic.disable_mtu_discovery,
                 max_udp_payload_size: juicity.quic.mtu,
                 // Same receive-window rationale as hy2/tuic: quinn's
                 // 1.25 MiB stream default caps downloads around 2 Gbps
@@ -212,7 +209,6 @@ impl JuicityHandler {
                 // memory budget (see hy2).
                 stream_receive_window: Some(8 << 20),
                 conn_receive_window: Some(8 << 20),
-                ..crate::quic::QuicClientOptions::with_congestion(Some("bbr"))
             },
         )
         .await?;

@@ -27,7 +27,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | GET | `/api/v1/version` | 回傳原生契約身分、引擎建置版本、建置提交與目標平台；`built_at` 一律為 `null`。 |
 | GET | `/api/v1/capabilities` | 回傳已實作的資源與請求上限。 |
 | GET | `/api/v1/runtime?detail=summary\|full` | 回傳引擎階段、已接受的 generation，以及帶獨立時間戳記的使用者態流量。 |
-| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&limit=100&detail=summary\|full` | 列出可見的使用中使用者態連線。可選的 `src` 必須是不帶連接埠的 IP literal。 |
+| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | 列出可見的使用中使用者態連線。可選的 `src` 必須是不帶連接埠的 IP literal，可選的 `mac` 是來源 MAC 位址。 |
 | DELETE | `/api/v1/connections/{connection_id}`、`/api/v1/connections` | 確認精確的傳輸 owner 已關閉。批次關閉要帶過濾器，或明確指定 `all=true`。 |
 | GET | `/api/v1/flows`、`/api/v1/flows/{flow_id}` | 列出使用中與保留的終態使用者態決策。詳情會帶追蹤，證據按來源記錄。 |
 | GET | `/api/v1/nodes` | 回傳穩定的節點 ID、目前的直接成員或來源，以及符合資格要求的測量。 |
@@ -50,7 +50,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | POST | `/api/v1/dns/query` | 明確的 DNS 診斷。 |
 | GET | `/api/v1/dns/cache`、`/api/v1/dns/log` | 精確快取快照與用戶端查詢歷史。 |
 | DELETE | `/api/v1/dns/cache/{entry_id}`、`/api/v1/dns/cache` | 刪除單一精確的快取 incarnation，或依完整名稱與可選 type 刪除。 |
-| POST | `/api/v1/dns/cache/flush` | 等待記憶體快取與已啟用的持久化快取確認失效；不清空網域名稱路由事實。 |
+| POST | `/api/v1/dns/cache/flush` | 等待記憶體快取與已啟用的持久化快取確認失效，並將網域上游 bootstrap 快取標為待重新整理；不清空網域名稱路由事實。 |
 | POST | `/api/v1/routing/trace` | 固定目前 generation 的離線路由模擬，只支援 `resolve=none`。 |
 | GET | `/api/v1/rules` | 回傳目前 generation 的完整規則字典、fallback 與可用的來源位置。 |
 | GET | `/api/v1/dns/rules` | 回傳目前 generation 的 DNS 請求規則與回應規則，每個清單以 fallback 結尾。 |
@@ -85,7 +85,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 `GET /connections?detail=full` 回傳以下結構：
 
 ```json
-{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"pname":null,"state":"active","src":"192.0.2.1:50000","dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":null,"observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
+{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"pname":null,"state":"active","src":"192.0.2.1:50000","src_mac":null,"dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":null,"observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
 ```
 
 `total_tcp` 與 `total_udp` 是套用上限之前的匹配數。`src`、`dst`、`domain` 只在 `detail=full` 時出現。位元組計數以十進位字串表示。
@@ -93,6 +93,8 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 過濾發生在總量統計與合計上限檢查之前，總量包含所有匹配的可見記錄。記錄依註冊的觀測時間由新到舊排列；時間相同時，依 ID 字典序由低到高排列。
 
 IPv4 對映的 IPv6 來源依 IPv4 位址比較。
+
+`src_mac` 在兩種 `detail` 下都會出現，值是用戶端 MAC 位址的小寫冒號格式；未取得時為 null。該值取自該流第一個乙太網路訊框的來源位址：LAN 用戶端的位址，或路由器本機送出流量時其介面的位址。非乙太網路介面，以及沒有 eBPF handoff 的流（例如 LAN 上走 `must` 群組的 UDP/53）為 null。`mac` 過濾器接受路由條件 [`mac(...)`](routing.md#條件函式) 支援的寫法，不區分大小寫，只匹配 `src_mac` 相同的記錄；與 `src` 同時使用時兩者都要匹配。
 
 連線中的 `outbound` 是選路當時的群組或動作，既不是目前的葉節點，也不是依現狀重建的選擇。開啟記錄後，`flow_id`、擷取的 root-first 群組與葉 ID、首次觀測的 UTC 時間、網域名稱來源與使用者態 rule ID 都會關聯到保留的證據。缺少證據或證據已被淘汰時保持 unknown。
 
@@ -931,7 +933,7 @@ DNS 查詢、快取回應與 DNS 日誌分頁都會遮蔽用於顯示的 listene
 
 超出這份預算時回傳 `503 snapshot_unavailable`。游標無法識別時回傳 `410 snapshot_expired`；可識別但過濾器或 `limit` 不同的游標回傳 `400 invalid_request`。`entry_id` 標示精確的 incarnation，用舊 ID 刪不掉替代它的記錄。
 
-依 name 刪除可以跨精確 key 的各種變體，並用 type 限定範圍。刪除與 flush 與入庫發布序列化，會等已啟用的持久化確認失效；確認之後，舊的 foreground 或 refresh 不能把已刪的快取復活。flush 不清空 DNS 路由投影。
+依 name 刪除可以跨精確 key 的各種變體，並用 type 限定範圍。刪除與 flush 與入庫發布序列化，會等已啟用的持久化確認失效；確認之後，舊的 foreground 或 refresh 不能把已刪的快取復活。flush 還會將網域上游 bootstrap 快取標為待重新整理（保留 stale 回退），不清空 DNS 路由投影。
 
 DNS 查詢、快取與日誌的完整 JSON 回應上限都是 262144 位元組。快取與日誌分頁如果下一筆會超出上限，就提前結束並回傳 `next_cursor`，因此 `limit` 只是上限，不保證筆數。單筆記錄本身就超限時，會獨佔一頁完整回傳，不受這個上限約束。
 
@@ -1347,7 +1349,7 @@ geodata owner 存在時，`GET /geodata` 還會報告下面這些欄位：
 
 同一個 owner 還在連線追蹤記錄中時，並行或重複的關閉會共用同一個真實完成訊號，也就是 `Pending`，並繼承成功或 `Failed` 的結果。處於 `Closing` 或 `Failed` 狀態的 owner 不會被回報成 `Gone` 或 404。ID 不存在，或擷取的 owner 已被別的 incarnation 替換時，仍然回傳 `Gone` 或 404；不可關閉的非使用者態 owner 回傳 409；無法確認退役回傳 503。
 
-批次關閉只擷取一次匹配集合，支援 `type=tcp|udp|all` 與不帶連接埠的 `src`。既沒限制網路也沒限制來源時，必須帶 `all=true`；只寫 `type=all` 不算過濾。匹配超過 1000 筆時先回傳 413，一條連線都不關。
+批次關閉只擷取一次匹配集合，支援 `type=tcp|udp|all`、不帶連接埠的 `src` 與來源 MAC 位址 `mac`。網路、來源 IP 與 MAC 都沒限制時，必須帶 `all=true`；只寫 `type=all` 不算過濾。匹配超過 1000 筆時先回傳 413，一條連線都不關。
 
 成功時回傳實際的 `closed/skipped`。關閉選定集合之後新出現的連線不受影響。批次關閉中只要有一項退役無法確認，就等所有選定的連線處理完，再回傳 503，`error.details` 帶上 `closed/skipped` 計數；這些連線不會復原。
 
@@ -1440,7 +1442,7 @@ Clash listener 允許任意 CORS 來源，沒有原生 API 那樣的 Host 與 Or
 | GET | `/logs` | 透過 WebSocket 或分塊 JSON 列推送 tracing 事件；所有訂閱者共用一個 256 槽位的廣播佇列，`?level=` 預設為 `info`。 |
 | GET | `/dns/query` | 經 honk DNS 解析 `?name=` 並回傳 DoH 風格 JSON；`?type=` 預設為 `A`。 |
 | POST | `/cache/fakeip/flush` | 相容性 no-op，回傳 204；沒有持久化 FakeIP 對映可清除。 |
-| POST | `/cache/dns/flush` | 清除存活 DNS 快取及其持久化 DNS 狀態。 |
+| POST | `/cache/dns/flush` | 清除存活 DNS 快取及其持久化 DNS 狀態，並將網域上游 bootstrap 快取標為待重新整理。 |
 | GET | `/providers/proxies` | 將非空群組暴露為 Clash proxy provider。每個 provider 是一個代理群組，不是訂閱；訂閱狀態見 [Provider 觀測與重新整理](#provider-觀測與重新整理)。 |
 | GET | `/providers/rules` | 回傳目前空樁文件 `{"providers":[]}`。 |
 | GET | `/ui`, `/ui/*` | 將 `/ui` 重新導向到 `/ui/`，並提供已設定的外部 UI 目錄。 |
@@ -1457,9 +1459,9 @@ Clash listener 允許任意 CORS 來源，沒有原生 API 那樣的 Host 與 Or
 
 `GET /configs` 還回傳固定的相容欄位，它們不設定任何功能：`mode-list: ["Rule","Global","Direct"]`、值為 0 的 `port`、`socks-port` 與 `mixed-port`、為 `false` 的 `allow-lan` 與 `ipv6`、`bind-address: "*"`、設定的 `log-level`，以及 `tun: {"enable":false}`。
 
-`GET /proxies` 回傳 `{"proxies":{"<name>":<document>}}`；`GET /proxies/{name}` 回傳單一文件。節點文件含 `name`、`type`、`udp: true` 與 `history`。群組文件含 `name`、`type`、成員名稱清單 `all`、TCP 選擇 `now` 與 `history`；Score 另含 `scoreVerification`。`GLOBAL` 含 `type: "selector"`、`all` 與 `now`，沒有 `history`。
+`GET /proxies` 回傳 `{"proxies":{"<name>":<document>}}`；`GET /proxies/{name}` 回傳單一文件。節點文件含 `name`、`type`、`udp: true`、`alive` 與 `history`。群組文件含 `name`、`type`、成員名稱清單 `all`、TCP 選擇 `now` 與 `history`；Score 另含 `scoreVerification`。`GLOBAL` 含 `type: "selector"`、`all` 與 `now`，沒有 `history`。
 
-節點 `type` 為 `Shadowsocks`、`Trojan`、`Vmess`、`Vless`、`Socks5`、`Hysteria2`、`Tuic`、`Juicity`、`AnyTLS`、`Chain`、`Direct` 或 `Reject`，其中 `Reject` 對應 `block`。群組 `type` 為 `selector`、`url_test`、`load_balance` 或 `fallback`；Score 回報為 `url_test`。`history` 項目為 `{time,delay}`，取最近一次真實 TCP IPv4 測量。
+節點 `type` 為 `Shadowsocks`、`Trojan`、`Vmess`、`Vless`、`Socks5`、`Hysteria2`、`Tuic`、`Juicity`、`AnyTLS`、`Chain`、`Direct` 或 `Reject`，其中 `Reject` 對應 `block`。群組 `type` 為 `selector`、`url_test`、`load_balance` 或 `fallback`；Score 回報為 `url_test`。`history` 項目為 `{time,delay}`，取最近一次真實 TCP IPv4 測量。節點 `alive` 表示已有合格健康檢查或真實流量結果的位址族的 TCP 健康狀態：其中任一位址族存活、或尚無任何結果時為 `true`，全部失效時為 `false`；`history` 保留最近一次成功樣本，所以 `alive: false` 的節點仍可能顯示延遲。
 
 `GET /rules` 回傳 `{"rules":[{"type","payload","proxy"}]}`，由設定的路由規則產生，不含原生規則 ID，也沒有 fallback 列。
 
@@ -1675,7 +1677,7 @@ B = { businessStarts, sources: { cold, periodic, recovery }, trialStarts,
 
 | 欄位 | 說明 |
 | --- | --- |
-| `socketAdmission.refused` | Endpoint 網路 bootstrap 需要兩個額度，而整個 DNS socket 分割區不足兩個時被拒絕的次數。 |
+| `socketAdmission.refused` | Endpoint 網路 bootstrap 所需額度（單族策略 1 個，雙棧策略 2 個）超過整個 DNS socket 分割區上限時被拒絕的次數。 |
 | `socketAdmission.timeouts` | 因 admission 期限耗盡而回傳的必要實體 socket admission 呼叫。 |
 | `proxyAdmission.timeouts` | 因 admission 期限耗盡而回傳的必要代理 stream 或非原始 packet 準備 admission 呼叫。 |
 | `pressure.retiredUdpPools` | 因壓力而選中退役的空閒 UDP socket pool，每個被摘除的 pool 只計一次。 |

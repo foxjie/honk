@@ -159,6 +159,24 @@ async fn test_dial_tcp_echo() {
 }
 
 #[tokio::test]
+async fn pmtud_follows_node_setting() {
+    let addr = start_server(TEST_PASSWORD).await;
+    let handler = JuicityHandler::new();
+    let timeout = Duration::from_secs(5);
+    for disabled in [false, true] {
+        let mut node = test_node(addr.port(), TEST_PASSWORD);
+        node.quic_mut().unwrap().disable_mtu_discovery = disabled;
+        let client = handler.build_client(&node, None).await.unwrap();
+        let stream = handler
+            .dial_via_client(Arc::clone(&client), addr, None, timeout)
+            .await
+            .unwrap();
+        let (conn, _) = client.connection(timeout).await.unwrap();
+        crate::proxy::tests::assert_pmtud_after_echo(&conn, stream, disabled).await;
+    }
+}
+
+#[tokio::test]
 async fn test_wrong_password_rejected() {
     let server_addr = start_server(TEST_PASSWORD).await;
     let node = test_node(server_addr.port(), "wrong-password");
@@ -762,4 +780,28 @@ async fn request_observation_follows_each_flow() {
             &[other.context().flow_id, opener.context().flow_id]
         );
     }
+}
+
+#[tokio::test]
+async fn ipv6_share_link_uses_unbracketed_server_name() {
+    let node = Node::from_share_link(&format!(
+        "juicity://{TEST_UUID}:{TEST_PASSWORD}@[2001:db8::1]:443/"
+    ))
+    .unwrap();
+    assert_eq!(node.host(), "[2001:db8::1]");
+    let client = JuicityHandler::new()
+        .build_client(&node, None)
+        .await
+        .unwrap();
+    assert_eq!(client.quic.server_name, "2001:db8::1");
+
+    let sni_node = Node::from_share_link(&format!(
+        "juicity://{TEST_UUID}:{TEST_PASSWORD}@[2001:db8::1]:443/?sni=edge.example"
+    ))
+    .unwrap();
+    let sni_client = JuicityHandler::new()
+        .build_client(&sni_node, None)
+        .await
+        .unwrap();
+    assert_eq!(sni_client.quic.server_name, "edge.example");
 }

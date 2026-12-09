@@ -26,6 +26,7 @@ use crate::error::{ConfigError, DetailedConfigError, ErrorCategory};
 use crate::node::{Node, OutboundConfig, ShadowsocksConfig};
 use crate::options::vocab::{optional_text, vmess_cipher, xhttp_stream_transport};
 
+mod ech;
 mod options;
 mod xhttp;
 
@@ -311,6 +312,8 @@ struct VmessLinkJson {
     security: Option<String>,
     /// Transport: tcp / ws / grpc / xhttp / splithttp.
     net: Option<String>,
+    #[serde(default)]
+    udp_over_tcp: bool,
     /// Legacy header type; XHTTP exporters use this field for the mode.
     r#type: Option<String>,
     /// HTTP host for WS/XHTTP; lower-priority TLS SNI on other transports.
@@ -413,6 +416,7 @@ impl VmessLinkJson {
                 .map_err(|reason| ConfigError::Parse(reason.into()))?
                 .map(str::to_owned),
                 network: None,
+                udp_over_tcp: self.udp_over_tcp,
                 transport: stream,
                 tls,
             }),
@@ -708,11 +712,24 @@ fn percent_decode_credential(
         .transpose()
 }
 
+fn form_decode_bytes(s: &str) -> Vec<u8> {
+    decode_uri_bytes(s, true)
+}
+
 fn percent_decode_bytes(s: &str) -> Vec<u8> {
+    decode_uri_bytes(s, false)
+}
+
+fn decode_uri_bytes(s: &str, plus_as_space: bool) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let Ok(decoded) = hex_to_byte(bytes[i + 1], bytes[i + 2])

@@ -32,6 +32,7 @@
 | --- | --- |
 | Proxy 契约 | `proxy/{error,packet,outbound,registry}.rs` |
 | 协议族 | `proxy/shadowsocks/{mod,aead2022,stream}.rs`；`proxy/vless/{mod,handler,mux,cool,encryption}.rs` |
+| VMess | `proxy/vmess/uot.rs` 准备 UoT 流，`proxy/vmess/relay.rs` 中继加密记录。VMess 与 Trojan 共用 `transport::prepare_transport` 建立底层连接。 |
 | QUIC | `quic/{path_health,flow_control,metrics,endpoint,client,stream,boring}.rs` |
 | AnyTLS | `proxy/anytls/{padding,writer,overflow}.rs` |
 | Score 与健康 | `group/score/{evidence,ranking,feedback}.rs`；`alive/{health,urltest}.rs` |
@@ -102,14 +103,14 @@ native socket 包在 `PacketTransport` 后面；tunnel 协议在自己的真实 
 
 `src/descriptor.rs` 里的 `ProtocolDescriptor` 是唯一的逐协议事实表。predicate 接
 收具体节点，因为 VLESS 的 `network` 和 TCP path，以及 Trojan 的 transport，会影
-响 capability 或 pooling。Trojan 与 AnyTLS 共用 `network_allows_udp`；VLESS 使用
-规范的 `VlessConfig::udp_enabled()`。
+响 capability 或 pooling。Trojan 与 AnyTLS 共用 `network_allows_udp`。VMess 和 VLESS
+分别使用各自的 `udp_enabled()` 判断 UDP 能力。
 
 | 协议 | `supports_udp` | `pool_ready_streams` | `pool_bare_tcp` | Generation runtime | 分享链接 scheme |
 | --- | --- | --- | --- | --- | --- |
 | Shadowsocks（含 2022） | 是 | 否 | 是 | `None` | `ss` |
 | Trojan | `network` 缺省或包含 `udp` 时 | 仅 `tcp`/空 transport | XHTTP 之外 | `None` | `trojan` |
-| VMess | 否 | 否 | XHTTP 之外 | `None` | `vmess` |
+| VMess | `udp_over_tcp` 为 `true` 且 `network` 允许 UDP 时 | 否 | XHTTP 之外 | `None` | `vmess` |
 | VLESS | `network` 允许 UDP 时 | 否 | direct TCP path 且非 XHTTP | `Vless` | `vless` |
 | SOCKS5 | 是 | 是 | 是 | `None` | `socks5`、`socks4`、`socks4a` |
 | Hysteria2 | 是 | 否 | 否 | `Quic` | `hysteria2`、`hysteria` |
@@ -156,13 +157,13 @@ capability 拒绝，调用方可以继续回退到配置中的冷候选。显式
 | `socks5` | SOCKS CONNECT | RFC 1928 UDP association。每个客户端源有一条控制流和一个连接到中继的 socket，供其所有目的地共用。每个 header 写入自己的目的地，每个应答返回真实线上来源（IPv4-mapped IPv6 规范化为 IPv4）。域名来源仅在等于拨号域名且端口一致时才投影为捕获的目标，其他名字不经 DNS 直接丢弃。发送时只写入拨号域名，其他名字以数值目标发出。被截断、RSV 非零、分片（`FRAG != 0`）或域名不是 UTF-8 的中继 datagram 只丢弃该包并记 DEBUG；未知 ATYP 或控制流 EOF 结束 association。协商和认证、ASSOCIATE 请求和应答（含中继域名解析）各有五秒超时。 |
 | `ss` / Shadowsocks 2022 | Shadowsocks stream | Shadowsocks packet framing；每个客户端源一个已连接的服务端 socket 与加密状态，可发往任意目的地（见下文） |
 | `trojan` | 共享 transport 上的 Trojan stream | `network` 允许 UDP 时使用 Trojan UDP framing；每个客户端源一条 associate 流，每个 frame 自带对端地址 |
-| `vmess` | VMess stream | 未实现 |
+| `vmess` | VMess stream | 启用时以 `CMD_TCP` 连接 `sp.v2.udp-over-tcp.arpa:0`，承载非连接模式 UoT v2 |
 | `vless` | 由独立 multiplex policy 选择 direct、H2 或 Mux.Cool | `network` 允许 UDP 时可用；encoding 与可选 UDP multiplex 决定路径 |
 | `hysteria2` | QUIC stream | Hysteria2 QUIC datagram |
 | `anytls` | AnyTLS 逻辑 stream | UoT v2 逻辑 stream |
 | `tuic` | TUIC v5 QUIC stream | QUIC datagram 或 uni-stream fallback |
 | `juicity` | Juicity QUIC stream | 每个客户端源一条长度分帧 QUIC bi stream，承载所有目的地 |
-| `chain` | 经各跳的 handler 逐跳拨号；见[链式节点](#链式节点) | 出口的 `dial_udp_over`（Trojan、VLESS 原生 UDP）；出口为 Trojan 时也可用其 `prepare_shared_source_over` |
+| `chain` | 经各跳的处理器逐跳拨号。见[链式节点](#链式节点)。 | 符合条件的 Trojan、VMess UoT v2 和原生 UDP VLESS 出口使用 `dial_udp_over`。配置链的 Trojan 或 VMess UoT v2 出口也支持 `prepare_shared_source_over`。 |
 
 Shadowsocks 的传统 AEAD 和 2022 版本用一个 `MultiTargetTransport` 承载同一客户端
 source 的所有目的地。它只有一个连到服务端的带 mark socket 和一份加密状态。2022
@@ -176,12 +177,9 @@ source 的所有目的地。它只有一个连到服务端的带 mark socket 和
 功后提交。外层 socket 仍连接服务端，所以未经请求的对端能否到达客户端，取决于服务
 端自己的 NAT 行为。
 
-VMess 和 VLESS entry 只在 `rprx` feature 下编译，`honk-core` 和 `honk-tool` 的默
-认 feature 集启用了它。不带 `rprx` 时，这些节点形式仍能解析，但 registry 里没有
-对应的 entry，拨号会以普通的 `No handler for protocol` 拒绝。feature-off 构建不
-分配 VLESS runtime pool，也不分配 carrier semaphore。单元测试通过 `cfg(test)` 保
-留 backend 覆盖；feature 边界集成测试链接正常的 library，用来验证这两种构建的区
-别。
+`honk-core` 和 `honk-tool` 默认启用 `rprx`。关闭后仍可解析 VMess 和 VLESS 节点。
+普通 UDP 组选路会跳过这些叶子节点，直接拨号会返回 `MissingProtocolHandler`。
+该构建不会分配 VLESS 运行时池或载体信号量。`cfg(test)` 保留后端单元测试，功能边界集成测试链接常规构建的库。
 
 ## Runtime 所有权与 reload
 
@@ -294,6 +292,8 @@ TCP -> optional TLS or REALITY -> optional WebSocket, gRPC or XHTTP -> protocol 
 以边缘 IP 为地址，分发域名只出现在该 header 中。因此，同一条共享路径为 Trojan、
 VMess 和 VLESS 提供一致的 TLS、REALITY、WS、gRPC 和 XHTTP 建立过程。
 
+VMess 和 VLESS 共用 `src/proxy/uot.rs` 中的 `StreamUotTransport` 来处理非连接模式 UoT v2。首次写入合并 UoT 请求和带目的地址的首个数据报。需要确认的 VMess 发送会等到中继对直接下层写入端完成整帧的 `flush`。各条流分别记录自己的请求。单跳 XHTTP 选定候选后，先准入中继任务并发布连接，再发送 VMess 请求头。
+
 如果物理 WebSocket 连接的对端先正常关闭，VMess 就无法再发送空的上行结束记录。
 只有在完整响应通过校验、所有业务字节都已转发时，中继才将其视为正常结束。
 未发送的结束记录不会计为已发送；连接仍可写时，仍须发送并刷出该记录。
@@ -341,6 +341,7 @@ protobuf 单 bytes 字段 envelope。最多允许一个 16 KiB 的应用消息�
 
 VMess 在关闭 duplex 半边前记录 relay 返回的错误，使响应头及消息体解码
 失败传递到流 owner，而不是变成 EOF。
+VMess TCP 流和 UoT 关联的每个方向最多可用 65,536 个 AES-GCM 记录 nonce。用完后，下一条需要 nonce 的记录会返回 `BrokenPipe`。继续传输需要建立新会话，使用新密钥。
 
 #### XHTTP carrier 与逻辑流所有权
 
@@ -398,11 +399,7 @@ Basic Authorization header；显式配置的 Authorization 优先。同源重定
 中由 [`subtag()` 规则](../reference/dns.md#节点服务器域名)路由的主机名。
 `resolve_with*` 用于 DNS 上游 endpoint，会跳过它，因此上游自己的域名不会递归。其
 余情况下，配置的 bootstrap resolver 通过带 bypass mark 的 UDP/TCP 发出查询。查询
-失败时回退到 `/etc/hosts` 及 `/etc/resolv.conf` 中第一个数字 nameserver；DNS
-socket 同样带 mark，不调用 libc NSS，也不追加搜索后缀。A 和 AAAA 并发查询，各自
-有独立的 3 s 预算。只接受与随机查询 ID 及原问题完全匹配的响应；被截断的 UDP 应答
-会改用带 mark 的 TCP 重试。`query_ech_config` 通过同一 raw 路径查询 DNS HTTPS 记
-录，`qtype 65`，并提取 SVCB `ech` 参数。
+失败时回退到 `/etc/hosts` 及异步读取的 `/etc/resolv.conf` 中第一个数字 nameserver；DNS socket 同样带 mark，不调用 libc NSS，也不追加搜索后缀。UDP 查询复用单个已连接的带 mark socket 并按单调时钟重传（`400 ms`、`1,200 ms`，最多 3 次），只接受与随机查询 ID 及原问题完全匹配的响应，校验头部 RCODE（`0` 提取地址与最小 RR TTL，`3` 返回空结果以保留回退，其余码失败），并在剩余查询预算内将截断（`TC=1`）应答改用带 mark 的 TCP 重试。双栈 A/AAAA 并发查询，各自享有 3 s 预算并采用非对称完成窗口（偏好族优先 `500 ms`、非偏好族优先 `1,000 ms`），deadline 到期时不丢弃已取得的非空地址族；单族模式只查询该地址族。`query_ech_config` 在同样的 3 s 查询超时内通过同一 raw 路径查询 DNS HTTPS 记录（`qtype 65`），并提取 SVCB `ech` 参数。
 
 解析完成后，`src/address_race.rs` 为代理服务器的 TCP `connect_marked` 和共享
 QUIC `QuicClient` 安排连接尝试。IPv4 和 IPv6 稳定交错，最多同时 race 两个地址。
@@ -439,7 +436,7 @@ REALITY；REALITY 用自己的握手后检查替代 PKI。
 - h2 ALPS 使用历史 `0x4469` codepoint；本次核对的[uTLS Chrome_133
   profile](https://github.com/refraction-networking/utls/blob/aa6edf4b11af/u_parrots.go)
   使用 `0x44cd`；
-- 没有真实 ECHConfigList 时的 ECH GREASE。
+- 正交启用的 ECH GREASE（未选中真实 ECHConfig 时由 BoringSSL 发送 GREASE，包括有效 `ECHConfigList` 不含受支持参数的情况）。
 
 其他 `utls_imitate` 名称会记录 warning，并使用这个 profile。
 `tls_implementation = "tls"` 保持普通的 BoringSSL ClientHello。两者都不承诺完整
@@ -447,13 +444,9 @@ REALITY；REALITY 用自己的握手后检查替代 PKI。
 
 ### ECH 与证书 pin
 
-节点可以内联提供静态 ECHConfigList，也可以通过文件提供。显式配置无效时，registry
-构建会失败。服务端返回 `ECH_REJECTED` 时 fail-closed；服务端提供的 retry config
-会记录日志，但不持久化。
+节点可以内联（`ech_config`）或通过文件（`ech_config_path`）提供静态 Base64 编码的 RFC 9849 `ECHConfigList`。`honk-config` 在 `Node` admission 阶段对内联值执行 Base64 解码（解码后最多 65,537 字节）和零分配的 RFC 9849 结构化校验，其语义与 BoringSSL 的 `ssl_is_valid_ech_config_list` 一致；TCP TLS 和 QUIC 在文件加载与 registry 预检（`Node::uses_tls()`，覆盖 QUIC、AnyTLS 与普通非 REALITY TLS，REALITY 忽略普通 TLS pin 与 ECH）时复用同一校验器。在 QUIC crypto 路径上，`BoringQuicClientConfig::new` 会在 `SslContextBuilder` 之前先用零分配结构化校验器快速拒绝非法列表，再通过 BoringSSL 做权威校验，确保所有调用方在 `start_session` 前对格式错误字节 fail-closed。服务端返回 `ECH_REJECTED` 时 fail-closed；服务端提供的 retry config 会记录日志，但不持久化。
 
-只启用 ECH discovery 时，connector 会在连接期间通过 bootstrap 路径查询 DNS HTTPS
-记录。正结果采用受限的记录 TTL，负结果缓存五分钟。discovery 是 best-effort，采用
-fail-open：查询失败时，这条连接不使用真实 ECH，Chrome 模式仍可发送 ECH GREASE。
+只启用 ECH discovery 时（TCP TLS 和 QUIC 共用 `uses_ech_discovery()` 与 `node.tls_server_name()`），connector 会在连接期间通过 bootstrap 路径查询 DNS HTTPS 记录。正结果在按受限的记录 TTL 缓存前先经过结构化校验；格式错误的 HTTPS RR `ech` 载荷在 `DEBUG` 级别忽略并负缓存五分钟，与查询未命中一致。discovery 是 best-effort，采用 fail-open：查询失败或记录格式错误时，这条连接不使用真实 ECH。在 Chrome（`utls`）模式下，TCP TLS 与 QUIC 均与 `set_ech_config_list` 正交地启用 ECH GREASE，因此在未发现配置或有效 `ECHConfigList` 不含受支持参数时，BoringSSL 仍会发送 GREASE。
 
 `pinSHA256`，对应 `tls_pin_sha256`，会比较叶证书的 SHA-256 digest，并替代 PKI
 chain 校验和主机名校验。无效 pin 一律 fail-closed。TCP TLS 和 QUIC crypto
@@ -551,7 +544,7 @@ empty-first 或 poisoned-child 规则。request 和第一个 datagram 在一次�
 真实 sing-box 1.12.4 的 direct outbound 由第一个目的地决定形态。域名 request 之
 后，同名的逐包 FQDN 会被映射；数值 request 之后，逐包 FQDN 会报
 `invalid AddrPort: missing address`，并终止整个 association。H2MUX PacketAddr、
-AnyTLS、Trojan、SOCKS5 和 Shadowsocks 适用同一规则，即 `addr::dialed_name`。
+VMess UoT v2、AnyTLS、Trojan、SOCKS5 和 Shadowsocks 适用同一规则，即 `addr::dialed_name`。
 Juicity 未改动，也无法验证，因为没有 juicity-server 可用。
 
 类型化的 policy、size 和 carrier-capacity 拒绝都是终态的本地结果，与拥塞或
@@ -606,7 +599,7 @@ Mux.Cool 给各 scope 分配不同的 child SID，这些 SID 可以共享物理 
 Hysteria2 在 scope 的不同目的地之间复用一个 Session ID，TUIC 复用一个
 association ID。不同 scope 可以共用物理 QUIC connection，但不共用逻辑
 association。关闭 `rprx` 时，这些 QUIC source 路径以及它们的 shutdown join 仍可
-用；只有 VLESS 分支依赖这个 feature。
+用。VMess 和 VLESS 都需要 `rprx`。
 
 Hysteria2 和 TUIC 的两种接收模式都用既有的有界重组器保留实际回包来源。Hysteria2
 各分片的来源必须一致。TUIC 的后续分片可以省略地址，等第零片提供来源，即使第零片
@@ -615,7 +608,7 @@ Hysteria2 和 TUIC 的两种接收模式都用既有的有界重组器保留实�
 foreign IP。TUIC 的零长度 payload 仍是 datagram；Hysteria2 保留既有的空入站
 payload 拒绝。保留来源并不保证远端 NAT 的映射或过滤行为。
 
-`MultiTargetTransport` 是 Shadowsocks、Juicity、SOCKS5、Trojan、AnyTLS 和 VLESS
+`MultiTargetTransport` 是 Shadowsocks、Juicity、SOCKS5、Trojan、AnyTLS、VMess UoT v2 和 VLESS
 UoT v2/H2MUX 共用的通用 source transport。Hysteria2、TUIC 和 VLESS XUDP/Mux.Cool
 保留具体分支，使发送路径不被装箱。每个客户端源为其所有目的地持有一条逻辑
 association：一个 Shadowsocks socket 与加密 session、一条 Juicity 双向流、一条
@@ -854,11 +847,19 @@ Hysteria2 的 HTTP/3 层刻意做得小，而且只在本模块内实现：contr
 
 Hysteria2 沿用 sing-quic 的 lazy TCP 建立方式：打开双向流后，拨号就返回；首次写入合并请求和载荷，首次读取校验并移除响应，从而省下一次 RTT。
 
-`salamander.rs` 实现自带的 Salamander 混淆。它在每个 wire datagram 前面加 8 字节
-随机 salt，并用重复的 `BLAKE2b-256(password || salt)` 和 payload 做 XOR。client
-端口跳跃由 `hy2_port_hopping` 和 `hy2_hop_interval` 控制，从第一次发送起就选择配
-置的目标端口。服务端必须把这个端口范围 DNAT 到 listener。接收 metadata 会把回包
-源端口重写成 nominal remote 端口，让 QUIC 只看到一个稳定的 peer。
+`salamander.rs` 配合 `salamander/cipher.rs` 和 `salamander/linux.rs` 实现自带的
+Salamander 混淆与批量 UDP I/O：`cipher.rs` 预计算 BLAKE2b-256 密码前缀状态，在每
+个 wire datagram 前面加 8 字节随机 salt，并以 32 字节分块用重复的
+`BLAKE2b-256(password || salt)` 与 payload 做 XOR。客户端跳端口由
+`hy2_port_hopping` 和 `hy2_hop_interval` 控制，从第一次发送起按出站批次选择配置
+的目标端口（未开启跳端口时不加锁）。服务端必须把这个端口范围 DNAT 到 listener。
+接收 metadata 会把回包源端口重写成 nominal remote 端口，让 QUIC 只看到一个稳定的
+peer。在 Linux 上，`salamander/linux.rs` 通过临时探针 socket 初始化
+`quinn::udp::UdpSocketState`（保持流量 socket 原有分片与 mark 选项不变），提供
+`recvmmsg` 批量接收与受 16 个 segment 和 65,507 字节双重上限约束的 GSO `sendmsg`
+发送，在运行时 GSO 或 `recvmmsg` 失败时锁存降级为单包 I/O 并记一次 warning。共享
+的 `quic/defrag.rs` 直接把重组结果拷入调用方接收缓冲：单片 `Bytes` 保持零拷贝，
+多片在入表时转为紧凑自有缓冲，避免共享接收 slab 绕过单会话内存上限。
 
 quinn 的 1.25 MiB 窗口会让 stream 在 100 ms RTT 下大约受限于 12.5 MB/s。connection window 也限制内存；处理缓慢的接收方会缓冲约三倍 connection window 的数据。窗口从 8 MiB 起步，honk 的 quinn fork 通过 `TransportConfig::receive_window_autotune` 按 quic-go 的方式增长：一个 epoch 内，应用读走超过半个窗口，且读走这部分耗时少于 `4 × 比例 × RTT` 时，窗口翻倍。上限取 32 MiB 和配置窗口中较大的那个。增长只由应用实际读走的字节驱动，处理缓慢的接收方不会放大窗口，窗口也不会缩小。可以用 `tuic_init_stream_recv_window`/`tuic_init_conn_recv_window` 以及 hy2 的 `hy2_init_*` 覆盖默认值。
 
@@ -1033,7 +1034,7 @@ runtime 准入校验这些绑定。`build_reusing_with_admission` 先构建或�
 
 UDP 复用 `dial_chain` 的逐跳拨号，把最后一跳的载体交给 `PacketOutbound::dial_udp_over` 或 `SharedSourceOutbound::prepare_shared_source_over`。封装节点检查 UDP 目的端口，并执行协议自己的回复校验。符合条件的隧道 VLESS 即使用 `auto` 也采用原生封装。
 
-`descriptor::carries_udp(UdpPath)` 对普通节点和单跳折叠用 `Own(node)`，通过 `Tunneled { exit }` 检查多跳路径的出口封装能力。前序每个实体跳（包括入口）都必须满足 `Node::supports_tunneled_dial()`，绑定路径上的处理器也必须可执行。配置的 Trojan 出口链提供 `tunneled_shared` 槽，安装后的源关联持有唯一接收器和建立时的路径准入，各端点视图结算各自的 Score。组出口多跳路由和隧道 VLESS 按流建立传输。单跳折叠沿用节点自己的源关联规则，路径证据仍归选中该路径的视图。
+`descriptor::carries_udp(UdpPath)` 对普通节点和单跳折叠用 `Own(node)`，通过 `Tunneled { exit }` 检查多跳路径的出口封装能力。前序每个实体跳（包括入口）都必须满足 `Node::supports_tunneled_dial()`，绑定路径上的处理器也必须可执行。配置链的 Trojan 或符合条件的 VMess UoT v2 出口提供 `tunneled_shared` 槽，安装后的源关联持有唯一接收器和建立时的路径准入，各端点视图结算各自的 Score。组出口多跳路由和隧道 VLESS 按流建立传输。单跳折叠沿用节点自己的源关联规则，路径证据仍归选中该路径的视图。
 
 UDP 健康跟随准入的实体路径、健康域和地址族。准备及发送完成都不会给出 UDP 成功证据，交付回复才确认路径。类型化传输故障可以定位到实体跳或有序前缀，见[出口存活](../reference/groups.md#出口存活)。
 

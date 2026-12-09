@@ -30,7 +30,7 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | GET | `/api/v1/runtime/outbounds` | Full-width per-kind outbound counters from the shared statistics lifetime. |
 | GET | `/api/v1/runtime/memory` | Actual process RSS and available cgroup-v2 readings; unknown values are null. |
 | GET | `/api/v1/runtime/traffic/history`, `/api/v1/runtime/memory/history` | Bounded samples; optional `window_seconds` and `max_points`, each 1–600 and default 600. |
-| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&limit=100&detail=summary\|full` | Visible active userspace connections; `src` is an optional IP literal without port. |
+| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | Visible active userspace connections; `src` is an optional IP literal without port, `mac` an optional source MAC address. |
 | GET | `/api/v1/flows`, `/api/v1/flows/{flow_id}` | Active and retained terminal userspace decisions; detail includes the source-recorded trace. |
 | GET | `/api/v1/nodes` | Stable node IDs, current direct group membership/provenance and qualified measurements. |
 | POST | `/api/v1/nodes` | Create a main-source node from `{name,link}`; 201 only after activation. |
@@ -52,7 +52,7 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | POST | `/api/v1/dns/query` | Live diagnostic query. |
 | GET | `/api/v1/dns/cache`, `/api/v1/dns/log` | Exact cache inspection and retained client outcomes. |
 | DELETE | `/api/v1/dns/cache/{entry_id}`, `/api/v1/dns/cache` | Invalidate one exact incarnation, or a name and optional types. |
-| POST | `/api/v1/dns/cache/flush` | Invalidate the DNS cache with acknowledged persistence fencing. |
+| POST | `/api/v1/dns/cache/flush` | Invalidate the DNS cache and domain-upstream bootstrap caches with acknowledged persistence fencing. |
 | POST | `/api/v1/routing/trace` | Generation-pinned simulation with `resolve: "none"`. |
 | GET | `/api/v1/rules` | Complete generation-scoped rule dictionary including fallback. |
 | GET | `/api/v1/dns/rules` | Running generation's DNS request and response rules, each list ending with its fallback. |
@@ -84,7 +84,7 @@ Requesting `detail=full` does not grant elevated permissions. The API rejects un
 `GET /connections?detail=full` returns this shape:
 
 ```json
-{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"pname":null,"state":"active","src":"192.0.2.1:50000","dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":null,"observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
+{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"pname":null,"state":"active","src":"192.0.2.1:50000","src_mac":null,"dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":null,"observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
 ```
 
 `total_tcp` and `total_udp` count matching rows before the limit. `src`, `dst` and `domain` appear only with `detail=full`. Byte counters are decimal strings.
@@ -92,6 +92,8 @@ Requesting `detail=full` does not grant elevated permissions. The API rejects un
 Filters apply before totals and the combined limit, so totals include every matching visible row. Rows appear newest registered first, with lexical ID order breaking ties.
 
 IPv4-mapped IPv6 sources compare as IPv4.
+
+`src_mac` appears with either detail: the client's MAC address in lower-case colon form, or null when none was captured. It is the source address of the flow's first Ethernet frame: a LAN client's address, or the router's own interface address for traffic the router sends. Non-Ethernet interfaces and flows without an eBPF handoff, such as LAN UDP/53 routed to a `must` group, report null. The `mac` filter accepts the forms of the routing [`mac(...)`](routing.md#condition-functions) condition in any case and matches only rows whose `src_mac` is equal; with `src` both must match.
 
 `outbound` reports the group or action chosen at routing time. It is not the current leaf, and honk does not rebuild it from later state. With recording enabled, `flow_id`, the captured root-first group and leaf IDs, the first-observation UTC time and the domain provenance point to retained evidence. Missing or evicted evidence remains unknown.
 
@@ -1007,7 +1009,7 @@ Eviction is per shard and also bounded by cached answer bytes, so a shard can ev
 
 The common cache owner fences old foreground and refresh publications and queued persistent puts, then waits for persistence deletion acknowledgement. Old work cannot resurrect invalidated entries after success. Persistence errors propagate instead of reporting a successful flush.
 
-Routing and domain maps are not cleared.
+A full flush also marks domain-upstream bootstrap caches dirty (retaining stale fallback). Routing and domain maps are not cleared.
 
 `GET /dns/log` records each completed ordinary client DNS outcome once. It includes a known client socket and ingress, plus parseable refusals and errors. Native and Clash diagnostics and background refresh duplicates are excluded. `record_dns_log` defaults true and permits recording while its independent DNS-log demand is active, retaining at most 512 records and 8 MiB.
 
@@ -1452,7 +1454,7 @@ A closing or failed close is not reported as a fabricated gone state or 404. Abs
 
 Unconfirmed retirement returns 503. Closing one shared XUDP view does not kill its carrier or siblings.
 
-Bulk DELETE accepts `type=all|tcp|udp`, optional source IP `src`, and `all=true|false`. Without a narrowing type or source filter, `all=true` is required. It snapshots the live set once and rejects more than 1000 matches with 413 before closing anything.
+Bulk DELETE accepts `type=all|tcp|udp`, optional source IP `src`, optional source MAC `mac`, and `all=true|false`. Without a narrowing type, source or MAC filter, `all=true` is required. It snapshots the live set once and rejects more than 1000 matches with 413 before closing anything.
 
 Success returns `{closed,skipped}`. Vanished rows do not count as closed, and non-closable rows are skipped. A retirement failure returns 503 after every selected close has finished, with the `{closed,skipped}` counts in `error.details`.
 
@@ -1541,7 +1543,7 @@ The table follows the router in `crates/honk-core/src/clash_api.rs`.
 | GET | `/logs` | Stream tracing events over WebSocket or chunked JSON lines from one shared 256-slot broadcast queue; `?level=` defaults to `info`. |
 | GET | `/dns/query` | Resolve `?name=` through honk DNS and return DoH-style JSON; `?type=` defaults to `A`. |
 | POST | `/cache/fakeip/flush` | Compatibility no-op returning 204; no FakeIP mappings are persisted to flush. |
-| POST | `/cache/dns/flush` | Flush the live DNS cache and its persisted DNS state. |
+| POST | `/cache/dns/flush` | Flush the live DNS cache, its persisted DNS state, and domain-upstream bootstrap caches. |
 | GET | `/providers/proxies` | Expose non-empty groups as Clash proxy providers. Each provider is a group, not a subscription; subscription state is under [Provider observations and refresh](#provider-observations-and-refresh). |
 | GET | `/providers/rules` | Return the current stub document `{"providers":[]}`. |
 | GET | `/ui`, `/ui/*` | Redirect `/ui` to `/ui/` and serve the configured external UI directory. |
@@ -1558,9 +1560,9 @@ Each subscriber's level filter runs after the shared queue. Lagged clients skip 
 
 `GET /configs` also returns fixed compatibility fields that configure nothing: `mode-list: ["Rule","Global","Direct"]`, `port`, `socks-port` and `mixed-port` of 0, `allow-lan` and `ipv6` false, `bind-address: "*"`, the configured `log-level`, and `tun: {"enable":false}`.
 
-`GET /proxies` returns `{"proxies":{"<name>":<document>}}`; `GET /proxies/{name}` returns one document. A node document has `name`, `type`, `udp: true` and `history`. A group document has `name`, `type`, member names in `all`, its TCP choice in `now` and `history`; Score adds `scoreVerification`. `GLOBAL` has `type: "selector"`, `all` and `now` but no `history`.
+`GET /proxies` returns `{"proxies":{"<name>":<document>}}`; `GET /proxies/{name}` returns one document. A node document has `name`, `type`, `udp: true`, `alive` and `history`. A group document has `name`, `type`, member names in `all`, its TCP choice in `now` and `history`; Score adds `scoreVerification`. `GLOBAL` has `type: "selector"`, `all` and `now` but no `history`.
 
-Node `type` is `Shadowsocks`, `Trojan`, `Vmess`, `Vless`, `Socks5`, `Hysteria2`, `Tuic`, `Juicity`, `AnyTLS`, `Chain`, `Direct` or `Reject` (for `block`). Group `type` is `selector`, `url_test`, `load_balance` or `fallback`; Score reports `url_test`. A `history` entry is `{time,delay}` from the latest real TCP IPv4 measurement.
+Node `type` is `Shadowsocks`, `Trojan`, `Vmess`, `Vless`, `Socks5`, `Hysteria2`, `Tuic`, `Juicity`, `AnyTLS`, `Chain`, `Direct` or `Reject` (for `block`). Group `type` is `selector`, `url_test`, `load_balance` or `fallback`; Score reports `url_test`. A `history` entry is `{time,delay}` from the latest real TCP IPv4 measurement. Node `alive` is the TCP health state of the address families that have a result from qualified health checks or real traffic: `true` when any of them is alive or none has a result yet, `false` when all of them are dead; `history` keeps the last successful sample, so a node with `alive: false` can still show a delay.
 
 `GET /rules` returns `{"rules":[{"type","payload","proxy"}]}`, built from the configured routing rules, without native rule IDs or a fallback row.
 
@@ -1787,7 +1789,7 @@ All `dns` fields are process-lifetime `u64` event counters shared across active 
 
 | Field | Meaning |
 | --- | --- |
-| `socketAdmission.refused` | Endpoint network bootstrap refused because the whole DNS socket partition is smaller than the two credits it needs. |
+| `socketAdmission.refused` | Endpoint network bootstrap refused because the whole DNS socket partition is smaller than the credits it needs (one for single-family strategies, two for dual-stack strategies). |
 | `socketAdmission.timeouts` | Mandatory physical socket admission calls that return because their admission deadline expires. |
 | `proxyAdmission.timeouts` | Mandatory proxy stream or non-raw packet preparation admission calls that return because their admission deadline expires. |
 | `pressure.retiredUdpPools` | Idle UDP socket pools selected for pressure retirement, once per detached pool. |

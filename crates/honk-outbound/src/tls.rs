@@ -6,8 +6,8 @@
 //! ECH: when a node carries an ECHConfigList (`ech_config` / `ech_config_path`)
 //! the connector offers real ECH via `SSL_set1_ech_config_list`; `ech_enabled`
 //! without a static config triggers DNS HTTPS-RR discovery (RFC 9460) at
-//! connect time; without either, Chrome mode sends ECH GREASE like a real
-//! browser.
+//! connect time; when no supported ECHConfig is selected, Chrome mode sends
+//! ECH GREASE like a real browser.
 //!
 //! Controlled by global config: tls_implementation ("tls"|"utls"), utls_imitate
 //! (only the Chrome profile exists; other values warn and fall back).
@@ -17,8 +17,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::Context as _;
-use base64::Engine;
-use base64::engine::general_purpose;
 use boring::error::ErrorStack;
 use boring::ssl::{
     CertificateCompressionAlgorithm, CertificateCompressor, ConnectConfiguration, SslConnector,
@@ -27,7 +25,9 @@ use boring::ssl::{
 use boring::x509::X509;
 use boring::x509::store::X509StoreBuilder;
 use foreign_types::ForeignTypeRef;
-use honk_config::node::{Node, ech_discovery_name};
+use honk_config::node::{
+    Node, decode_and_validate_ech_config_list, ech_discovery_name, validate_ech_config_list,
+};
 
 /// TLS client stream produced by [`TlsConnector::connect`].
 pub type TlsStream<S> = tokio_boring::SslStream<S>;
@@ -51,6 +51,10 @@ impl<S> BatchRead<S> {
             inner,
             pending_error: None,
         }
+    }
+
+    pub(crate) fn get_ref(&self) -> &S {
+        &self.inner
     }
 }
 
@@ -192,20 +196,19 @@ impl TlsConnector {
     /// Per-connection `Ssl` configuration: applies the parts of the Chrome
     /// profile that only exist per-SSL (permuted extensions, key shares,
     /// ALPS, ECH) — BoringSSL has no ctx-level API for these.
-    fn configuration(&self, ech: Option<Arc<Vec<u8>>>) -> anyhow::Result<ConnectConfiguration> {
+    fn configuration(&self, ech: Option<&[u8]>) -> anyhow::Result<ConnectConfiguration> {
         let mut cfg = self.connector.configure()?;
         if self.chrome {
             cfg.set_permute_extensions(true);
             set_chrome_key_shares_ssl_ref(&cfg)?;
+            // BoringSSL sends ECH GREASE only when no supported ECHConfig is selected.
+            cfg.set_enable_ech_grease(true);
             if self.alps {
                 add_chrome_alps(&mut cfg)?;
             }
         }
-        match ech {
-            Some(list) => cfg.set_ech_config_list(&list)?,
-            // Real Chrome always GREASEs ECH when it holds no ECH keys.
-            None if self.chrome => cfg.set_enable_ech_grease(true),
-            None => {}
+        if let Some(list) = ech {
+            cfg.set_ech_config_list(list)?;
         }
         Ok(cfg)
     }
@@ -215,21 +218,33 @@ impl TlsConnector {
         self.ech_discovery && ech_discovery_name(domain).is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn context_ptr(&self) -> usize {
+        self.connector.context().as_ptr() as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_chrome(&self) -> bool {
+        self.chrome
+    }
+
     /// TLS client handshake over `stream`, verifying the peer against
     /// `domain` (unless the node skips verification).
     pub async fn connect<S>(&self, domain: &str, stream: S) -> anyhow::Result<TlsStream<S>>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        let ech = match &self.ech_config_list {
-            Some(list) => Some(list.clone()),
-            None if self.ech_discovery => discover_ech_config(domain).await.map(Arc::new),
-            None => None,
+        let (cfg, has_ech) = match &self.ech_config_list {
+            Some(list) => (self.configuration(Some(list.as_slice()))?, true),
+            None if self.ech_discovery => {
+                let ech = discover_ech_config(domain).await;
+                (self.configuration(ech.as_deref())?, ech.is_some())
+            }
+            None => (self.configuration(None)?, false),
         };
-        let cfg = self.configuration(ech.clone())?;
         match tokio_boring::connect(cfg, domain, stream).await {
             Ok(stream) => {
-                if ech.is_some() {
+                if has_ech {
                     tracing::debug!(
                         ech_accepted = stream.ssl().ech_accepted(),
                         sni = domain,
@@ -323,22 +338,6 @@ fn build_root_store() -> Result<boring::x509::store::X509Store, ErrorStack> {
     Ok(builder.build())
 }
 
-/// Decode a base64 ECHConfigList (standard or URL-safe, padded or not).
-fn decode_ech_config_list(encoded: &str) -> anyhow::Result<Vec<u8>> {
-    let trimmed = encoded.trim();
-    for engine in [
-        &general_purpose::STANDARD,
-        &general_purpose::URL_SAFE,
-        &general_purpose::URL_SAFE_NO_PAD,
-        &general_purpose::STANDARD_NO_PAD,
-    ] {
-        if let Ok(bytes) = engine.decode(trimmed) {
-            return Ok(bytes);
-        }
-    }
-    anyhow::bail!("invalid base64 ECHConfigList")
-}
-
 /// Resolve the node's ECHConfigList, if any. Explicit `ech_config` wins over
 /// `ech_config_path`. `ech_enabled` without configs is handled separately at
 /// connect time via DNS HTTPS-RR discovery ([`discover_ech_config`]).
@@ -360,13 +359,15 @@ fn load_ech_config_list_with_reader(
         return Ok(None);
     };
     if let Some(encoded) = &tls.ech_config {
-        return decode_ech_config_list(encoded)
+        return decode_and_validate_ech_config_list(encoded)
+            .map_err(anyhow::Error::msg)
             .map(Some)
             .with_context(|| format!("node {}: ech_config", node.name));
     }
     if let Some(path) = &tls.ech_config_path {
         let contents = read(path)?;
-        return decode_ech_config_list(&contents)
+        return decode_and_validate_ech_config_list(&contents)
+            .map_err(anyhow::Error::msg)
             .map(Some)
             .with_context(|| format!("node {}: ech_config_path", node.name));
     }
@@ -439,9 +440,33 @@ struct EchCacheEntry {
     expires: std::time::Instant,
 }
 
+const MAX_ECH_CACHE_ENTRIES: usize = 256;
+
 static ECH_DISCOVERY_CACHE: LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, EchCacheEntry>>,
-> = LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    parking_lot::Mutex<std::collections::HashMap<String, EchCacheEntry>>,
+> = LazyLock::new(Default::default);
+
+fn insert_ech_cache_entry(
+    cache: &mut std::collections::HashMap<String, EchCacheEntry>,
+    key: String,
+    entry: EchCacheEntry,
+    now: std::time::Instant,
+) {
+    if !cache.contains_key(&key) && cache.len() >= MAX_ECH_CACHE_ENTRIES {
+        cache.retain(|_, existing| existing.expires > now);
+        while cache.len() >= MAX_ECH_CACHE_ENTRIES {
+            let Some(evict) = cache
+                .iter()
+                .min_by(|(k1, e1), (k2, e2)| e1.expires.cmp(&e2.expires).then_with(|| k1.cmp(k2)))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            cache.remove(&evict);
+        }
+    }
+    cache.insert(key, entry);
+}
 
 /// Discover a domain's ECHConfigList via DNS HTTPS records (RFC 9460),
 /// cached per domain (positive: record TTL clamped to 60s..1d; negative:
@@ -449,7 +474,7 @@ static ECH_DISCOVERY_CACHE: LazyLock<
 /// explicit `ech_config` which is fail-closed.
 pub async fn discover_ech_config(domain: &str) -> Option<Vec<u8>> {
     let key = ech_discovery_name(domain)?.to_ascii_lowercase();
-    if let Some(hit) = ECH_DISCOVERY_CACHE.lock().unwrap().get(&key)
+    if let Some(hit) = ECH_DISCOVERY_CACHE.lock().get(&key)
         && hit.expires > std::time::Instant::now()
     {
         return hit.config.clone();
@@ -460,18 +485,30 @@ pub async fn discover_ech_config(domain: &str) -> Option<Vec<u8>> {
     )
     .await
     {
-        Ok(Ok(Some((ech, ttl)))) => (Some(ech), ttl.clamp(60, 86400)),
+        Ok(Ok(Some((ech, ttl)))) => match validate_ech_config_list(&ech) {
+            Ok(()) => (Some(ech), ttl.clamp(60, 86400)),
+            Err(_) => {
+                tracing::debug!(
+                    domain = %key,
+                    "ignoring malformed ECHConfigList from DNS HTTPS RR"
+                );
+                (None, 300)
+            }
+        },
         _ => (None, 300),
     };
     if config.is_some() {
         tracing::debug!(domain = %key, "discovered ECH config via DNS HTTPS RR");
     }
-    ECH_DISCOVERY_CACHE.lock().unwrap().insert(
+    let now = std::time::Instant::now();
+    insert_ech_cache_entry(
+        &mut ECH_DISCOVERY_CACHE.lock(),
         key,
         EchCacheEntry {
             config: config.clone(),
-            expires: std::time::Instant::now() + std::time::Duration::from_secs(ttl as u64),
+            expires: now + std::time::Duration::from_secs(ttl as u64),
         },
+        now,
     );
     config
 }
@@ -670,13 +707,25 @@ pub fn build_dns_connector(
     alpn_wire: &[u8],
 ) -> anyhow::Result<TlsConnector> {
     let chrome = chrome_mode();
-    let mut builder = base_builder(skip_cert_verify)?;
-    if chrome {
-        apply_chrome_ctx(&mut builder)?;
-    }
-    builder.set_alpn_protos(alpn_wire)?;
+    let key = ConnectorKey {
+        reality: false,
+        skip_verify: skip_cert_verify,
+        pin: None,
+        alpn: (!alpn_wire.is_empty()).then(|| alpn_wire.to_vec()),
+        chrome,
+    };
+    let connector = shared_connector(key, || {
+        let mut builder = base_builder(skip_cert_verify)?;
+        if chrome {
+            apply_chrome_ctx(&mut builder)?;
+        }
+        if !alpn_wire.is_empty() {
+            builder.set_alpn_protos(alpn_wire)?;
+        }
+        Ok(builder.build())
+    })?;
     Ok(TlsConnector {
-        connector: builder.build(),
+        connector,
         chrome,
         alps: chrome && alpn_wire.windows(3).any(|proto| proto == b"\x02h2"),
         ech_config_list: None,
@@ -698,6 +747,9 @@ pub fn build_http_probe_connector(skip_cert_verify: bool) -> anyhow::Result<TlsC
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ech_tests;
 
 #[cfg(test)]
 mod pin_tests;

@@ -148,7 +148,7 @@ endpoint keeps its own decision token, generation, terminal transition, and
 five-tuple retirement fence.
 
 Common source admission and joined shutdown remain enabled without `rprx`;
-only the VLESS alternatives are feature-gated. Hy2/TUIC preserve the real reply
+only the VLESS and VMess alternatives are feature-gated. Hy2/TUIC preserve the real reply
 peer through bounded reassembly. Their QUIC send guard starts after source-gate
 admission and stays with the driver until the final I/O outcome is classified.
 
@@ -180,7 +180,7 @@ remaining budget determines UDP endpoint count. At the cap the fixed partition i
 | Accepted TCP flows | 16,384 | 6 each = 98,304 |
 | Retained TCP pool | 2048 | 1 each = 2048 |
 | Transient outbound dials | 1024 | 1 each = 1024 |
-| DNS-owned sockets | 256 | 1 credit per socket; endpoint network bootstrap reserves 2 (raw proxy-node resolver sockets are uncharged, see [DNS admission](./dns.md#resolution-pipeline)) |
+| DNS-owned sockets | 256 | 1 credit per socket; endpoint network bootstrap reserves 1 (single-family) or 2 (dual-stack) (raw proxy-node resolver sockets are uncharged, see [DNS admission](./dns.md#resolution-pipeline)) |
 | VLESS physical carriers | 8192 | 1 each = 8192 |
 | UDP endpoints | 32,768 | 10 each = 327,680 |
 | **Total** |  | **437,760** |
@@ -243,8 +243,9 @@ new input, and flush pending writes whenever input becomes idle. Each direction
 starts with an 8 KiB buffer. The first read that fills it marks a bulk flow, and
 that direction then uses a 65,535-byte buffer. Saturated reads therefore fit one
 maximum AnyTLS frame instead of fragmenting into 8 KiB writes or leaving a
-one-byte tail; only the first frame is small. Idle and chatty flows never grow,
-so a held connection costs 16 KiB of copy buffers instead of 128 KiB. Buffering never
+one-byte tail; only the first frame is small. Expanded directions shrink in place to 8 KiB
+after 60–120 s with no reads and writes flushed (re-expanding on a full read) and drop the
+buffer on EOF before drain; idle and chatty flows settle at 16 KiB, not 128 KiB. Buffering never
 requires the application to send another request or close before its current request leaves.
 
 The copy relay starts a 30-second idle window at the first source EOF, before the final flush and write-side shutdown. It samples copy progress every 100 ms but measures idle time with a monotonic clock. If polling is delayed past the deadline, the next poll ends the drain unless it observes a nonempty read or a destination-accepted write. Either renews the window; activity inside a pending transport flush does not. On expiry the totals include only destination-accepted bytes, and cleanup does not wait again for graceful shutdown. Native splice keeps its existing half-close and idle-drain policy.

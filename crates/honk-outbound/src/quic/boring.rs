@@ -21,9 +21,12 @@ use std::ptr;
 use std::sync::{Arc, LazyLock};
 
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
+use anyhow::Context as _;
 use boring::aead::{AeadCtx, Algorithm as AeadAlgorithm};
 use boring::error::ErrorStack;
-use boring::ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslVerifyMode, SslVersion};
+use boring::ssl::{
+    Ssl, SslContext, SslContextBuilder, SslMethod, SslRef, SslVerifyMode, SslVersion,
+};
 use bytes::BytesMut;
 use foreign_types::ForeignTypeRef;
 use hkdf::Hkdf;
@@ -521,7 +524,8 @@ pub struct BoringQuicOptions {
     pub skip_cert_verify: bool,
     /// Chrome ClientHello fingerprint.
     pub chrome: bool,
-    /// Static ECHConfigList; ECH GREASE applies when `chrome` and unset.
+    /// Static ECHConfigList; when `chrome` is set, ECH GREASE applies if no
+    /// supported ECHConfig is selected.
     pub ech_config_list: Option<Arc<Vec<u8>>>,
     /// pinSHA256 leaf-certificate fingerprint; replaces PKI and hostname
     /// verification when set.
@@ -556,6 +560,10 @@ impl BoringQuicClientConfig {
             pin_sha256,
             ticket_key,
         } = options;
+        if let Some(list) = &ech_config_list {
+            honk_config::node::validate_ech_config_list(list)
+                .map_err(|msg| anyhow::anyhow!("invalid ECHConfigList: {msg}"))?;
+        }
         let mut builder = SslContextBuilder::new(SslMethod::tls())?;
         // QUIC mandates TLS 1.3.
         builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
@@ -588,8 +596,16 @@ impl BoringQuicClientConfig {
             boring_sys::SSL_CTX_sess_set_new_cb(builder.as_ptr(), Some(on_new_session_cb));
         }
 
+        let ctx = builder.build();
+        if let Some(list) = &ech_config_list {
+            let mut probe = Ssl::new(&ctx).context("SSL_new failed for ECH validation")?;
+            probe
+                .set_ech_config_list(list)
+                .context("invalid ECHConfigList")?;
+        }
+
         Ok(Self {
-            ctx: builder.build(),
+            ctx,
             alpn_wire,
             chrome,
             ech_config_list,
@@ -603,6 +619,22 @@ impl BoringQuicClientConfig {
         let identity = self.ticket_key.as_deref().unwrap_or(server_name);
         // TLS 1.3 PSK resumption does not repeat certificate verification.
         format!("{identity}|skip_cert_verify={}", self.skip_cert_verify)
+    }
+}
+
+/// Mirror boring's `into_ssl`/`setup_verify_hostname`: omit SNI for IP
+/// literals (RFC 6066) and verify against iPAddress vs dNSName SANs.
+fn apply_server_name(ssl: &mut SslRef, server_name: &str) -> Result<(), ConnectError> {
+    let invalid = |_| ConnectError::InvalidServerName(server_name.into());
+    match server_name.parse::<std::net::IpAddr>() {
+        Ok(ip) => ssl.param_mut().set_ip(ip).map_err(invalid),
+        Err(_) => {
+            ssl.set_hostname(server_name).map_err(invalid)?;
+            // SNI alone does not configure certificate hostname verification.
+            let param = ssl.param_mut();
+            param.set_hostflags(boring::x509::verify::X509CheckFlags::NO_PARTIAL_WILDCARDS);
+            param.set_host(server_name).map_err(invalid)
+        }
     }
 }
 
@@ -623,15 +655,7 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
         // payload is actually sent is quinn's decision (into_0rtt), and
         // servers that ignore the offer are unaffected.
         unsafe { boring_sys::SSL_set_early_data_enabled(ssl.as_ptr(), 1) };
-        ssl.set_hostname(server_name)
-            .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
-        // SNI alone does not configure certificate hostname verification.
-        let cache_name = std::ffi::CString::new(server_name)
-            .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
-        let ok = unsafe { boring_sys::SSL_set1_host(ssl.as_ptr(), cache_name.as_ptr()) };
-        if ok != 1 {
-            return Err(ConnectError::InvalidServerName(server_name.into()));
-        }
+        apply_server_name(&mut ssl, server_name)?;
         // Resume a cached ticket when we have one for this server (PSK
         // handshake; the server may additionally accept 0-RTT early data).
         // pinSHA256 nodes never resume: PSK skips certificate verification,
@@ -659,13 +683,12 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
         if self.chrome {
             ssl.set_permute_extensions(true);
             crate::tls::set_chrome_key_shares_ssl_ref(&ssl).expect("SSL_set1_client_key_shares");
+            // BoringSSL sends ECH GREASE only when no supported ECHConfig is selected.
+            ssl.set_enable_ech_grease(true);
         }
-        match &self.ech_config_list {
-            Some(list) => ssl
-                .set_ech_config_list(list)
-                .expect("invalid ECHConfigList"),
-            None if self.chrome => ssl.set_enable_ech_grease(true),
-            None => {}
+        if let Some(list) = &self.ech_config_list {
+            ssl.set_ech_config_list(list)
+                .expect("ECHConfigList validated in BoringQuicClientConfig::new");
         }
 
         let ok = unsafe { boring_sys::SSL_set_quic_method(ssl.as_ptr(), &QUIC_METHOD) };
@@ -1025,3 +1048,6 @@ impl Session for BoringQuicSession {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ech_tests;

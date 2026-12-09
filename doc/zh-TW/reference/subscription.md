@@ -256,7 +256,7 @@ socks5://user:password@127.0.0.1:1080#local
 vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 ```
 
-空行、註釋和 Shadowrocket 的 `REMARKS=`、`STATUS=` 中繼資料行，honk 會忽略，也不產生節點 warning。其餘每行交給 `Node::from_share_link` 解析；不支援或格式錯誤的行會略過並記 warning。honk 不執行代理外掛，所以帶非空外掛值的分享連結也略過。正文裡沒有一個受支援的節點 URI 時，包括只有中繼資料的正文，honk 拒絕整個正文。標準的分享連結欄位和協定見[節點參考](./nodes.md)。
+空行、註釋和 Shadowrocket 的 `REMARKS=`、`STATUS=` 中繼資料行，honk 會忽略，也不產生節點 warning。其餘每行交給 `Node::from_share_link` 解析；不支援或格式錯誤的行會略過並記 warning，格式錯誤或不支援的 ECH 條目（例如無效的 Base64/RFC 9849 酬載、衝突的 ECH 查詢參數或不支援的 `ech=` 解析器 URL）會逐條略過（`malformed-subscription-entry`），不會拒絕同一訂閱中的正常節點。honk 不執行代理外掛，所以帶非空外掛值的分享連結也略過。正文裡沒有一個受支援的節點 URI 時，包括只有中繼資料的正文，honk 拒絕整個正文。標準的分享連結欄位和協定見[節點參考](./nodes.md)。
 
 ### Clash YAML 與 JSON
 
@@ -280,6 +280,7 @@ vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 | `skip-cert-verify`、`skip_cert_verify`、`insecure` | `skip_cert_verify` | 須使用原生布林值；已提供的別名必須一致。 |
 | `fingerprint`、`pin-sha256`、`pin_sha256` | `tls_pin_sha256` | 葉憑證 SHA-256 固定值，十六進位，忽略冒號和空白；它取代 PKI 與主機名稱驗證。所有 TLS 協定都會匯入 Clash 的 `fingerprint`，不帶 TLS 的協定則略過該條目。已提供的別名必須一致。 |
 | `alpn` | `tls_alpn` | raw TCP TLS 的有序字串清單或逗號分隔字串；XHTTP 只接受 H2，省略時正規化為 `["h2"]`。QUIC 保留下文的協定專屬規則。 |
+| `ech-opts` | `ech_enabled`、`ech_config` | 包含布林值 `enable`、可選靜態 Base64 `config`（省略或為空時開啟 DNS 探索）與 `query-server-name` 的對映。停用或 null 的區塊即使出現在非 TLS 協定上也會被忽略。活躍的 `enable: true` 會拒絕非 TLS 協定、未知的活躍子鍵以及僅用於探索的 `query-server-name`（`unsupported-subscription-entry`；靜態 `config` 優先於 `query-server-name`），並拒絕 `tls: false` 或無效的型別／`config`（`malformed-subscription-entry`）。 |
 | `disable-sni`, `disable_sni` | — | `true` 時略過該條目；`false` 可以接受。 |
 
 #### 協定專屬選項
@@ -288,13 +289,21 @@ vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 
 | 協定 | 匯入的選項 |
 | --- | --- |
-| Hysteria2 | `password`/`auth`，以及 `obfs: salamander` 與 `obfs-password`。支援上傳/下載頻寬、`ports`/`mport` 跳躍埠範圍、`hop-interval`/`mhop`、接收視窗、MTU 與 MTU 探索設定。 |
-| TUIC | UUID/密碼、擁塞控制、ALPN、接收視窗、MTU。 |
+| Hysteria2 | `password`/`auth`，以及 `obfs: salamander` 與 `obfs-password`。支援上傳/下載頻寬、`ports`/`mport`/`port-hopping`/`port_hopping` 跳躍埠範圍、`hop-interval`/`mhop`、接收視窗、MTU 與 MTU 探索設定。 |
+| TUIC | UUID 與密碼、壅塞控制、ALPN、接收視窗、MTU 與路徑 MTU 探索。 |
+| Juicity | UUID 與密碼、MTU 與路徑 MTU 探索。 |
 | AnyTLS | `idle-session-check-interval`、`idle-session-timeout`、`min-idle-session`。 |
+| VMess | `udp-over-tcp` 與 `udp_over_tcp` 都接受布林值或物件。`true` 或 `{enabled: true, version: 2}` 會啟用 UoT v2，版本可省略或設為 `0`、`2`。啟用其他封包編碼、逐包位址封裝或多工會使條目遭拒。 |
 
-明確關閉的 feature block 按停用處理，honk 不會把它當成已啟用的不支援的 feature。原生支援 UDP 的協定接受 `udp: true`；VMess 沒有 UDP 路徑，honk 忽略這個宣告，節點仍按 TCP 匯入。節點模型保留不了明確 UDP 限制時，honk 拒絕匯入。
+Hysteria2、TUIC 和 Juicity 接受 `disable-mtu-discovery`、`disable_mtu_discovery`、`disable-path-mtu-discovery`、`disable_path_mtu_discovery` 和 `disablePathMTUDiscovery`。設為 `true` 即可停用路徑 MTU 探索。Clash 會忽略 `null`，其餘已設定的別名須使用相同的布林值。其他協定若帶有生效的值，該項目會以 `unsupported-subscription-entry` 遭拒。`false`、`null`、`0` 和 `""` 等未生效的值會被忽略。
+
+明確關閉的 feature block 按停用處理，honk 不會把它當成已啟用的不支援的 feature。VMess 單獨設定 `udp: true` 時仍只啟用 TCP。即使已啟用 UoT v2，`udp: false` 仍會停用 UDP。節點模型保留不了明確 UDP 限制時，honk 拒絕匯入。
+
+啟用 VMess UoT 時，非零 `alterId`（別名為 `alter_id`、`alter-id`）或 UoT 物件中生效的未知選項，會使該項目以 `unsupported-subscription-entry` 略過。非整數 `version`（包括字串 `"2"`）會得到 `malformed-subscription-entry`。停用 UoT 時，帶有舊版 `alterId` 的 Clash 項目仍可匯入為純 TCP 節點。v2rayN JSON 匯入器仍會忽略 `aid`。
 
 TUIC 允許省略密碼或使用空密碼。Hysteria2 和 Juicity 接受與執行時固定選擇一致的 `h3` ALPN。
+
+Hysteria2 埠跳躍別名按 `ports`、`mport`、`port-hopping`、`port_hopping` 的順序解析。null、空字串或純空白文字，以及空陣列不提供宣告。已提供的字串、有限數字或陣列會把範圍分隔符 `:` 正規化為 `-`，再按標準的非零埠集合比較，因此 `["4000:5000", 6000]` 與 `6000,4000-5000` 或相鄰區間這類等價寫法會視為一致，並保留第一個非空別名的正規化寫法。範圍衝突，或者任意別名無效、正規化後為空或包含重複埠時，即使同時存在有效別名，條目也會被拒絕。
 
 Juicity 的流接收視窗和連線接收視窗初始都是 8 MiB，自適應流控可以分別把它們調高到最多 32 MiB。匯入時的初始視窗欄位接受缺失、`0` 或 `8388608`，其他覆寫值拒絕。
 
@@ -394,9 +403,12 @@ TLS/SNI、REALITY、WebSocket/gRPC 升級 header、VLESS 封包選項，以及�
 | 來源特有情況 | 匯入行為 |
 | --- | --- |
 | WebSocket `transport.headers` | `Host` 保留為獨立的 string 欄位，重複的 Host 別名會被拒絕。其他 string 值原樣保留，空字串也算；null 忽略，其他型別會讓條目被拒絕。名稱和值遵循[節點 header 約定](./nodes.md#欄位)。 |
+| VMess `udp_over_tcp` | 這是 honk 匯入 sing-box 格式項目時接受的擴充。`true` 或含 `enabled: true` 的物件會啟用 UoT v2，版本可省略或設為整數 `2`。`network: tcp` 停用 UDP。sing-box 1.12 的 VMess 入站支援 UoT v2，官方 1.12 VMess 出站設定沒有這個欄位。 |
 | VLESS 未啟用 H2MUX/UoT 封裝，且沒有明確 `packet_encoding` 選擇其他路徑 | 使用 Single XUDP 並允許 UDP。這是 sing-box 匯入的預設值，不是 Auto 的全域意義。 |
 | gRPC 服務名為空或省略 | 保留 sing-box 的空服務名，不使用 honk 的 `GunService` 預設值。 |
 | Hysteria2 提供 `server_ports`，未提供 `server_port` | 以第一個跳躍埠作為名義 endpoint。 |
+| Hysteria2、TUIC 或 Juicity 的 `disable_path_mtu_discovery` / `disable_mtu_discovery` | 選用；提供時任選一個鍵並填入布林值。`true` 會停用路徑 MTU 探索。同時提供兩個鍵（即使值相同），或填入 `null` 等非布林值時，honk 會略過該項目。 |
+| `tls.ech` | 包含布林值 `enabled`、可選 `config`（單一 `-----BEGIN ECH CONFIGS-----` PEM 字串或行陣列；省略或為空時開啟 DNS 探索）、`config_path` 與 `query_server_name` 的物件。非活躍區塊（`enabled` 缺失、`null` 或 `false`）會被忽略。`tls.enabled: false` 與活躍 `ech.enabled: true` 的組合、活躍的 `config_path`、僅用於探索的 `query_server_name`（靜態 `config` 優先）、非 `ECH CONFIGS`／多區塊／帶標頭行／尾部多餘內容的 PEM、無效的 Base64/RFC 9849 酬載以及未知的活躍 ECH 子欄位都會以 `malformed-subscription-entry` 略過該條目。 |
 | 節點級 uTLS 指紋提示 | 不覆寫 honk 的行程級 TLS 選擇。 |
 
 不支援的鏈式代理、wire feature 或認證要求，honk 會報錯，不會直接忽略。
@@ -417,6 +429,8 @@ TLS/SNI、REALITY、WebSocket/gRPC 升級 header、VLESS 封包選項，以及�
 
 允許為空的可選記錄憑據會逐位元組保留空字串和帶引號的空白，包括 SOCKS 使用者名稱和密碼、Hysteria2 認證值、TUIC 密碼。明確空值仍優先於位置參數；要求非空憑據的協定仍然拒絕空值。
 
+`hysteria2`、`tuic` 和 `juicity` 文字記錄接受 [Clash 的五個 MTU 探索別名](#協定專屬選項)，參數名稱與值均不區分大小寫。`1`、`true`、`yes`、`on` 會停用探索，`0`、`false`、`no`、`off` 則維持啟用。任一值為空或無效，或重複設定的值轉換後不一致時，honk 會略過該筆記錄。
+
 honk 在賦值前比較記錄裡的 `transport`/`network` 流傳輸宣告；重複 key 也比。空字串和 `tcp` 都表示裸 TCP。宣告衝突或含不支援的傳輸方式時，honk 拒絕該條目。
 
 AnyTLS 記錄裡的 `network` 表示封包 capability，不是流傳輸方式。honk 在選擇前驗證所有重複的 `network`、`udp` 和 `udp-relay` 值。等價宣告保留第一個明確網路值的寫法；只要有一個值無效或衝突，honk 就拒絕該記錄。
@@ -429,7 +443,7 @@ Surge 的 `server-cert-fingerprint-sha256` 對映到 honk 的葉憑證 pin，兩
 
 honk 在賦值前比較記錄裡的 `skip-cert-verify`、`allow-insecure`、`insecure`，以及取反後的 `tls-verification`。`tls-verification=false,insecure=true` 算一致；`tls-verification=true,insecure=true` 時，honk 拒絕該條目。記錄文字只接受不區分大小寫的 `true/yes/1/on` 和 `false/no/0/off`；空字串和 `t/y/f/n` 仍是無效值。憑證固定規則的限制不變。
 
-Quantumult X 裡有效的 `tls-cert-sha256` / `tls-pubkey-sha256` 固定憑證設定，honk 會拒絕：honk 的葉憑證 pin 替代 PKI，不能替換一個尚未確認等價的外部驗證約定。明確設定 `tls-verification=false` 時，QX 會忽略這兩類 pin，匯入後保留這種停用驗證的行為。有效的 QX REALITY 會按[官方設定](https://github.com/crossutility/Quantumult-X/blob/master/sample.conf)忽略自訂的 `tls-alpn` 和 session-ticket 設定；普通 TLS 沒有這個例外。舊 VMess `aead=false`、啟用的 Shadowsocks UoT/SSR、不支援的 TLS ALPN，以及停用 TLS session 重用，honk 都會拒絕，不會直接忽略。
+Quantumult X 裡有效的 `tls-cert-sha256` / `tls-pubkey-sha256` 固定憑證設定，honk 會拒絕：honk 的葉憑證 pin 替代 PKI，不能替換一個尚未確認等價的外部驗證約定。明確設定 `tls-verification=false` 時，QX 會忽略這兩類 pin，匯入後保留這種停用驗證的行為。有效的 QX REALITY 會按[官方設定](https://github.com/crossutility/Quantumult-X/blob/master/sample.conf)忽略自訂的 `tls-alpn` 和 session-ticket 設定；普通 TLS 沒有這個例外。舊 VMess `aead=false`、啟用的 Shadowsocks UoT/SSR、不支援的 TLS ALPN，以及停用 TLS session 重用，honk 都會拒絕，不會直接忽略。用戶端記錄不支援 ECH；活躍的 ECH 選項仍會拒絕該記錄。
 
 ## 離線解析與探測
 

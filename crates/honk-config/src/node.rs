@@ -1,7 +1,9 @@
 use std::borrow::Cow;
+use std::net::Ipv6Addr;
 
 use serde::{Deserialize, Serialize};
 
+mod ech;
 mod headers;
 mod protocol;
 mod validation;
@@ -9,6 +11,9 @@ mod vless;
 mod wire;
 mod xhttp;
 
+pub use ech::{
+    MAX_ECH_CONFIG_BASE64_LEN, decode_and_validate_ech_config_list, validate_ech_config_list,
+};
 pub use protocol::*;
 pub(crate) use validation::bind_node_collection;
 pub use validation::{MAX_CHAIN_HOPS, validate_node_collection, validate_partial_node_collection};
@@ -139,10 +144,8 @@ impl Node {
     /// Later hops require this capability. Domain-based TLS ECH discovery
     /// needs a local DNS lookup, which the tunneled path refuses.
     pub fn supports_tunneled_dial(&self) -> bool {
-        if let Some(tls) = self.tls()
-            && tls.enabled
-            && tls.uses_ech_discovery()
-            && matches!(tls.effective_reality_public_key(), Ok(None))
+        if self.uses_tls()
+            && self.tls().is_some_and(TlsOptions::uses_ech_discovery)
             && ech_discovery_name(&self.tls_server_name()).is_some()
         {
             return false;
@@ -177,6 +180,7 @@ impl Node {
                     Ok(Some(true))
                 )
             }),
+            OutboundConfig::Vmess(config) => config.udp_enabled(),
             OutboundConfig::Vless(config) => {
                 config.multiplex == VlessMultiplex::Off
                     && config.udp_enabled()
@@ -195,22 +199,24 @@ impl Node {
         if let Some(sni) = self.tls().and_then(|tls| tls.sni.as_deref()) {
             return Cow::Borrowed(sni);
         }
-        if let Some(authority) = self
+        if let Some(host) = self
             .transport()
             .filter(|transport| transport.transport == "ws")
             .and_then(|transport| transport.ws_host.as_deref())
-            .and_then(|host| host.parse::<http::uri::Authority>().ok())
         {
-            // The TLS connector recognizes an IPv6 literal only without brackets.
-            return Cow::Owned(
-                authority
-                    .host()
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .to_owned(),
-            );
+            if host.parse::<Ipv6Addr>().is_ok() {
+                return Cow::Borrowed(host);
+            }
+            if let Ok(authority) = host.parse::<http::uri::Authority>() {
+                return Cow::Owned(authority.host().trim_matches(['[', ']']).to_owned());
+            }
         }
-        Cow::Borrowed(self.host())
+        let host = self.host();
+        let ipv6 = host
+            .strip_prefix('[')
+            .and_then(|name| name.strip_suffix(']'))
+            .filter(|name| name.parse::<Ipv6Addr>().is_ok());
+        Cow::Borrowed(ipv6.unwrap_or(host))
     }
 
     pub fn is_xhttp(&self) -> bool {
@@ -399,6 +405,25 @@ impl Node {
 
     pub fn tls_mut(&mut self) -> Option<&mut TlsOptions> {
         self.outbound.tls_mut()
+    }
+
+    pub fn quic(&self) -> Option<&QuicOptions> {
+        self.outbound.quic()
+    }
+
+    pub fn quic_mut(&mut self) -> Option<&mut QuicOptions> {
+        self.outbound.quic_mut()
+    }
+
+    /// Whether this node runs an ordinary (non-REALITY) TLS or QUIC TLS handshake.
+    /// QUIC and AnyTLS always dial TLS even when `tls.enabled` is left `false`;
+    /// REALITY runs its own handshake and ignores ordinary TLS pins and ECH.
+    pub fn uses_tls(&self) -> bool {
+        self.quic().is_some()
+            || self.anytls().is_some()
+            || self.tls().is_some_and(|tls| {
+                tls.enabled && matches!(tls.effective_reality_public_key(), Ok(None))
+            })
     }
 
     pub fn transport(&self) -> Option<&StreamTransportOptions> {

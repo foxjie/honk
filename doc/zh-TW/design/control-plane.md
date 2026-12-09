@@ -148,7 +148,7 @@ identity、正規化 client、協定/UDP path，以及 `ActualPeer` 或
 會合並 kernel/NFQUEUE 的 flow ownership：每個標準 endpoint 仍保有獨立的 decision
 token、generation、terminal transition 和五元組 retirement fence。
 
-關閉 `rprx` 時，共用的 source admission 和 shutdown join 仍然啟用，只有 VLESS 分
+關閉 `rprx` 時，共用的 source admission 和 shutdown join 仍然啟用，只有 VLESS 和 VMess 分
 支受 feature gate 限制。Hy2/TUIC 經有界重組保留真實來源；它們的 QUIC send guard
 在 source gate admission 之後開始，並由 driver 保留到最終 I/O 結果分類完成。
 
@@ -191,7 +191,7 @@ NFQUEUE 入口由 `PendingUdpVerdicts` 持有 token/generation、phase、FIFO ve
 | 已接受 TCP 流 | 16,384 | 每個 6 = 98,304 |
 | 保留 TCP pool | 2048 | 每個 1 = 2048 |
 | 臨時出站 dial | 1024 | 每個 1 = 1024 |
-| DNS 自有 socket | 256 | 每 socket 一個額度；endpoint 網路 bootstrap 預留兩個，原始代理節點的 resolver socket 不計入，見 [DNS admission](./dns.md#解析管線) |
+| DNS 自有 socket | 256 | 每 socket 1 個額度；endpoint 網路 bootstrap 依單族或雙棧預留 1 或 2 個額度，原始代理節點的 resolver socket 不計入，見 [DNS admission](./dns.md#解析管線) |
 | VLESS 實體 carrier | 8192 | 每個 1 = 8192 |
 | UDP endpoint | 32,768 | 每個 10 = 327,680 |
 | **合計** |  | **437,760** |
@@ -247,8 +247,9 @@ TCP accept 用的是描述符推導出的流預算，沒有獨立的 256 項上�
 copy pump 在讀取新輸入之前，先 flush 嗅探或協定設定階段已經緩衝的位元組；輸入暫時
 空閒時也會 flush 待發位元組。每個方向先用 8 KiB 緩衝區。第一次讀滿就判定為大流量，
 該方向此後改用 65,535 位元組緩衝區，讓滿載 read 正好裝下一個最大的 AnyTLS frame，
-不會拆成多次 8 KiB write，也不留下單位元組的尾訊框，只有首訊框較小。空閒和小流量連線不
-會擴容，所以一條空閒連線的 copy 緩衝區是 16 KiB，不是 128 KiB。應用不必再發一個
+不會拆成多次 8 KiB write，也不留下單位元組的尾訊框，只有首訊框較小。擴容方向在待發位元組
+刷空且無新讀取 60–120 秒後原地縮回 8 KiB（再次讀滿時重新擴容），並在 EOF 排空前
+釋放緩衝區；閒置和小流量連線穩定在 16 KiB，而非 128 KiB。應用不必再發一個
 請求，也不必關閉連線，就能把當前請求送出去。
 
 使用者空間的複製中繼從任一來源首次傳回 EOF 時啟動 30 秒閒置計時，涵蓋最後一次清空緩衝區與寫入端半關閉。中繼每 100 毫秒取樣複製進度，但用單調時鐘計算閒置時間。如果工作直到期限過後才再次獲得排程，這次輪詢就結束排空，除非觀察到新的非空讀取或目的端新接受的位元組。這兩種進展都會延長期限；傳輸層自行清空緩衝區不算進度。逾時後只計入目的端已接受的位元組，清理不再等候正常關閉。原生 `splice` 的半關閉與閒置排空策略不變。
